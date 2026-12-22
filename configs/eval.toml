@@ -1,0 +1,24 @@
+# Fixed evaluation set and settings. Checkpoints under comparison use exactly these.
+version = "eval-core-v1"
+data_version = "data-v1"
+seed = 20261219
+
+# Items per source from the data-v1 test/regression splits. Sources not listed are used in full.
+[subset]
+squad2-dev-answerable = 1000
+squad2-dev-unanswerable = 1000
+
+[decoding]
+temperature = 0.0
+max_tokens = 512
+max_model_len = 8192
+
+# Few-shot examples: one per filter, picked from the train split only.
+# The regression set (MMLU) has no training counterpart, so it is always zero-shot.
+[few_shot]
+tool_use = [{ source = "xlam", kind = "tool_call" }, { source = "xlam", kind = "abstain" }]
+math = [{ source = "gsm8k-train", kind = "answer" }, { source = "gsm8k-train", kind = "answer" }]
+grounded_qa = [
+  { source = "squad2-train", kind = "answer", answerable = true },
+  { source = "squad2-train", kind = "abstain", answerable = false },
+]

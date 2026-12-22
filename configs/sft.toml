@@ -1,0 +1,45 @@
+# Full SFT run (Modal L4, 24 GB, Ada sm89): bf16 LoRA on the unquantised base.
+# Mixture rebalanced after the L4 smoke run over-refused (30% abstain examples -> ~21% here).
+name = "sft"
+data_version = "data-v1"
+seed = 20261219
+max_length = 1536
+
+[model]
+id = "Qwen/Qwen3-1.7B"
+revision = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+quantization = "none"
+dtype = "bfloat16"
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.05
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[train]
+per_device_batch_size = 4      # batch 8 x 1,536 tokens OOMs on 24 GB (fp32 logits over a 152k vocab)
+gradient_accumulation_steps = 4
+learning_rate = 2e-4
+lr_scheduler = "cosine"
+warmup_ratio = 0.03
+epochs = 1
+logging_steps = 10
+save_steps = 100               # ~11 min on an L4; checkpoints go to the Modal volume
+eval_steps = 200
+
+# 16,000 training items, hash-ordered sample from the train split.
+[mixture]
+"xlam:tool_call" = 6000
+"xlam:abstain" = 1500
+"squad2-train:answerable" = 3000
+"squad2-train:unanswerable" = 1800
+"gsm8k-train:answer" = 3700
+
+# Validation loss only (cheap). Generation quality is measured on the test set afterwards.
+[validation_mixture]
+"xlam:tool_call" = 80
+"xlam:abstain" = 40
+"squad2-train:answerable" = 60
+"squad2-train:unanswerable" = 60
+"gsm8k-train:answer" = 60

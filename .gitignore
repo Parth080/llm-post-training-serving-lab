@@ -1,0 +1,39 @@
+# Secrets
+.env
+.env.*
+
+# Large or generated files
+artifacts/
+/data/
+/docs/
+/tests/fixtures/
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+
+# AI assistant session/chat exports (local only, never committed)
+.claude/
+.codex/
+sessions/
+chat-exports/
+claude-*.md
+claude-*.txt
+claude-*.json
+claude-*.jsonl
+codex-*.md
+codex-*.txt
+codex-*.json
+codex-*.jsonl
+conversation-*.md
+conversation-*.txt
+*-claude-session*
+*-codex-session*
+*session-export*
+*chat-export*
+/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-*.txt

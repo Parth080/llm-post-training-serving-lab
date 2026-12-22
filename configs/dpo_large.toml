@@ -1,0 +1,46 @@
+# DPO on SFT-large: the same recipe as the DPO run on SFT (configs/dpo_v2.toml), with the parent
+# adapter from sft-large-20261220T185944Z-9bcbde8 and pairs built from SFT-large's own samples.
+# The parent is passed as --sft-adapter, and its weight digest is part of the run identity.
+# sft_config stays configs/sft.toml: it supplies the model, the data version and the prompt selection.
+# The 4,999 prompts are fresh for SFT and were excluded from SFT-large's training (exclude_ids_file).
+name = "dpo-large"
+seed = 20261220
+sft_config = "configs/sft.toml"
+
+[prompt_mixture]             # same 4,999 prompts as DPO on SFT (data/dpo/prompts-v1.txt), re-sampled from SFT-large
+"xlam:tool_call" = 1500
+"xlam:abstain" = 500
+"squad2-train:answerable" = 1000
+"squad2-train:unanswerable" = 1000
+"gsm8k-train:answer" = 1000
+
+[sampling]
+n = 4
+temperature = 0.8
+top_p = 0.95
+max_tokens = 512
+max_prompt_tokens = 1400
+
+[pairs]
+max_pairs_per_prompt = 2
+synthetic = true
+max_length = 1536
+balance_abstain_direction = true
+[pairs.caps]                 # generous: the direction balance does the final trimming
+syntax = 200
+semantics = 1500
+missed_abstention = 1200
+false_refusal = 1200
+
+[train]
+beta = 0.25
+loss_type = ["sigmoid", "sft"]
+loss_weights = [1.0, 0.5]
+learning_rate = 2e-5
+lr_scheduler = "cosine"
+warmup_ratio = 0.05
+epochs = 1
+per_device_batch_size = 2
+gradient_accumulation_steps = 8
+logging_steps = 10
+save_steps = 50

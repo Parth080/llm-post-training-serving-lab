@@ -1,0 +1,43 @@
+# SFT smoke run: ~100 examples, proves training, checkpoint upload, resume and adapter loading.
+# Kept separate from the full config on purpose.
+name = "sft-smoke"
+data_version = "data-v1"
+seed = 20261219
+max_length = 1536
+
+[model]
+id = "Qwen/Qwen3-1.7B"
+revision = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+quantization = "4bit-nf4"   # QLoRA; compute in fp16 (T4 has no bf16)
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.05
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[train]
+per_device_batch_size = 2
+gradient_accumulation_steps = 4
+learning_rate = 2e-4
+lr_scheduler = "cosine"
+warmup_ratio = 0.1
+epochs = 1
+logging_steps = 1
+save_steps = 3
+eval_steps = 6
+
+# Training mixture: items per stratum, hash-ordered sample from the train split.
+[mixture]
+"xlam:tool_call" = 30
+"xlam:abstain" = 10
+"squad2-train:answerable" = 20
+"squad2-train:unanswerable" = 20
+"gsm8k-train:answer" = 20
+
+[validation_mixture]
+"xlam:tool_call" = 6
+"xlam:abstain" = 2
+"squad2-train:answerable" = 4
+"squad2-train:unanswerable" = 4
+"gsm8k-train:answer" = 4

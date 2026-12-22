@@ -1,0 +1,43 @@
+# DPO from the SFT adapter (Modal L4). The prompt mix excludes every item SFT trained on.
+name = "dpo"
+seed = 20261220
+sft_config = "configs/sft.toml"   # model, data version and the SFT mixture to exclude
+
+[prompt_mixture]
+"xlam:tool_call" = 1500
+"xlam:abstain" = 500
+"squad2-train:answerable" = 1000
+"squad2-train:unanswerable" = 1000
+"gsm8k-train:answer" = 1000
+
+[sampling]
+n = 4
+temperature = 0.8
+top_p = 0.95
+max_tokens = 512
+max_prompt_tokens = 1400
+
+[pairs]
+max_pairs_per_prompt = 2
+synthetic = true
+max_length = 1536            # prompt + reply + end token; longer pairs are dropped, never truncated
+# Rebalanced after the first build (3,826 pairs): 1,200 false_refusal (998 synthetic) against
+# 357 missed_abstention would push the policy to answer more, i.e. back towards hallucinating;
+# and SFT already writes valid JSON 99.4% of the time, so syntax pairs add little.
+[pairs.caps]                 # most pairs per rejection category
+syntax = 300
+semantics = 1500
+missed_abstention = 1200
+false_refusal = 450
+
+[train]
+beta = 0.1
+loss_type = "sigmoid"
+learning_rate = 2e-5
+lr_scheduler = "cosine"
+warmup_ratio = 0.05
+epochs = 1
+per_device_batch_size = 2
+gradient_accumulation_steps = 8
+logging_steps = 10
+save_steps = 50

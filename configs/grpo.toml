@@ -1,0 +1,29 @@
+# GRPO from the SFT adapter (Modal L4). Prompts exclude every item SFT trained on.
+name = "grpo"
+seed = 20261221
+sft_config = "configs/sft.toml"
+# Train only on prompts where SFT's 4 samples disagreed (1-3 right): 1,285 items. Others give no signal.
+prompt_ids_file = "data/grpo/prompts-v1.txt"
+
+[prompt_mixture]
+"xlam:tool_call" = 1200
+"xlam:abstain" = 400
+"squad2-train:answerable" = 800
+"squad2-train:unanswerable" = 800
+"gsm8k-train:answer" = 800
+
+[train]
+max_prompt_tokens = 1024       # longer prompts are dropped from the GRPO set (counted), never cut
+num_generations = 4            # group size
+max_completion_length = 384
+temperature = 0.8
+top_p = 0.95
+beta = 0.04                    # KL to the frozen SFT adapter
+learning_rate = 1e-5
+lr_scheduler = "cosine"
+warmup_ratio = 0.05
+max_steps = 200
+per_device_batch_size = 8      # completions per micro-batch (a multiple of num_generations)
+gradient_accumulation_steps = 2
+logging_steps = 5
+save_steps = 25

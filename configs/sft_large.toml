@@ -1,0 +1,45 @@
+# SFT-large: the data-scaling run. Same recipe as configs/sft.toml, about 2.6x the data.
+# Uses every train item except the 4,999 prompts reserved for DPO/GRPO, with SQuAD unanswerable
+# capped so abstentions stay at ~21% (the share that worked; ~30% made the smoke run over-refuse).
+name = "sft-large"
+data_version = "data-v1"
+seed = 20261219
+max_length = 1536
+exclude_ids_file = "data/dpo/prompts-v1.txt"
+
+[model]
+id = "Qwen/Qwen3-1.7B"
+revision = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+quantization = "none"
+dtype = "bfloat16"
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.05
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[train]
+per_device_batch_size = 4
+gradient_accumulation_steps = 4
+learning_rate = 2e-4
+lr_scheduler = "cosine"
+warmup_ratio = 0.03
+epochs = 1
+logging_steps = 20
+save_steps = 200               # ~12 min on an L4
+eval_steps = 500
+
+[mixture]                      # 41,237 items
+"xlam:tool_call" = 17864
+"xlam:abstain" = 2412
+"squad2-train:answerable" = 8572
+"squad2-train:unanswerable" = 6248
+"gsm8k-train:answer" = 6141
+
+[validation_mixture]           # same validation set as SFT-16k, so validation loss is comparable
+"xlam:tool_call" = 80
+"xlam:abstain" = 40
+"squad2-train:answerable" = 60
+"squad2-train:unanswerable" = 60
+"gsm8k-train:answer" = 60

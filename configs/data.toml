@@ -1,0 +1,39 @@
+# Data preparation config. Changing anything here means a new `version`:
+# manifests are immutable once published.
+
+version = "data-v1"
+seed = 20261219
+ngram_n = 13          # train items sharing any 13-word run with an eval prompt are dropped
+mmlu_per_subject = 20 # fixed regression set: 20 questions x 57 subjects
+
+# Fraction of each training source held out as our validation split (grouped).
+[validation_fraction]
+gsm8k-train = 0.05
+squad2-train = 0.05
+xlam = 0.03
+
+# Deterministic caps on training pools (hash-ordered sample). Eval sources are not capped.
+[caps]
+squad2-train-answerable = 10000
+squad2-train-unanswerable = 10000
+xlam = 20000
+xlam-irrelevance = 3000
+
+# Raw row counts at the pinned revisions; preparation fails if a download differs.
+[expected_raw_counts]
+gsm8k-train = 7473
+gsm8k-test = 1319
+squad2-train = 130319
+squad2-dev = 11873
+xlam = 60000
+mmlu-test = 14042
+bfcl-simple = 400
+bfcl-multiple = 200
+bfcl-parallel = 200
+bfcl-parallel_multiple = 200
+bfcl-live_simple = 258
+bfcl-live_multiple = 1053
+bfcl-live_parallel = 16
+bfcl-live_parallel_multiple = 24
+bfcl-irrelevance = 240
+bfcl-live_irrelevance = 882

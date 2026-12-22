@@ -1,0 +1,70 @@
+# Serving benchmark (vLLM vs SGLang) on one Kaggle T4. Both engines get the same manifest.
+version = "bench-v1"
+seed = 20261222
+served_name = "qwen3-1.7b"
+max_model_len = 8192          # same as the offline evaluation
+max_tokens = 512              # same as the offline evaluation
+temperature = 0.0
+request_timeout_s = 300
+ready_timeout_s = 1800        # first start JIT-compiles kernels on 4 CPUs
+engine_time_budget_s = 9000   # per engine; remaining workloads are skipped (and recorded) past this
+
+[model]
+id = "Qwen/Qwen3-1.7B"
+revision = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+dtype = "float16"             # both serving and offline scoring used FP16
+
+# Adapter key -> training run; weights come from adapters/<run>/ in the HF model repo.
+[adapters]
+sft = "sft-full-20261220T124903Z-f444c73"
+dpo = "dpo-v2-20261220T173233Z-4a88669"
+grpo = "grpo-train-20261220T163313Z-aeab99a"
+sft_large = "sft-large-20261220T185944Z-9bcbde8"
+dpo_large = "dpo-large-20261221T063615Z-b1a7a37"
+grpo_large = "grpo-large-20261221T063633Z-b1a7a37"
+
+# Offline (L4, FP16) evaluation runs to compare served quality against, item by item.
+[offline_eval]
+base = "eval-base-zero-20261220T124910Z-f444c73"
+sft = "eval-sft-zero-20261220T145019Z-67687be"
+dpo = "eval-dpo-v2-zero-20261220T175811Z-4a88669"
+grpo = "eval-grpo-zero-20261220T180154Z-aeab99a"
+sft_large = "eval-sft-large-zero-20261220T215705Z-9bcbde8"
+dpo_large = "eval-dpo-large-zero-20261221T065918Z-b1a7a37"
+grpo_large = "eval-grpo-large-zero-20261221T080352Z-b1a7a37"
+
+# Memory: vLLM sets total GPU use, SGLang the static share (weights + KV cache). The flags differ in
+# meaning, so the resulting KV-cache capacity is read from each server's log and reported.
+[engines.vllm]
+port = 8000
+pip = "vllm==0.35.0"
+flags = ["--gpu-memory-utilization", "0.85"]
+fallback_flags = ["--enforce-eager"]
+
+[engines.sglang]
+port = 30000
+pip = "sglang==1.0.0"
+# 0.80 gave 75,621 KV tokens vs vLLM's 66,048 at 0.85 (smoke run serve-bench-smoke-20261221T085643Z-921d55e).
+# At about 112 KiB per token that is 1.0 GiB more, about 0.068 of the T4, so 0.73 targets vLLM's capacity.
+flags = ["--mem-fraction-static", "0.73"]
+fallback_flags = ["--attention-backend", "triton", "--sampling-backend", "pytorch"]
+
+[warmup]
+requests = 16                 # per workload, before measuring; excluded from results
+
+[quality]
+per_bucket = 30               # stratified by source (SQuAD split by answerability): about 400 items
+concurrency = 32
+
+[shared_prefix]
+min_questions = 4             # SQuAD passages with at least 4 test questions: 95 passages, 404 questions
+concurrency = [1, 8, 32]
+
+[json_paired]
+n = 120                       # unique prompts, each sent free and constrained
+concurrency = [1, 8, 32]
+
+[burst]
+bursts = 6
+per_burst = 48
+gap_s = 15.0

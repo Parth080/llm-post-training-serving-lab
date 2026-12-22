@@ -1,0 +1,44 @@
+# SFT smoke run on Modal (L4, 24 GB, Ada sm89): same ~100-example mixture as the T4 smoke, but the
+# hardware allows bf16 LoRA on the unquantised base, so no 4-bit. Kept separate from the full config.
+name = "sft-smoke-l4"
+data_version = "data-v1"
+seed = 20261219
+max_length = 1536
+
+[model]
+id = "Qwen/Qwen3-1.7B"
+revision = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+quantization = "none"
+dtype = "bfloat16"
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.05
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[train]
+# Batch 8 x 1,536 tokens OOMs on 24 GB: fp32 logits over a 152k vocab alone need ~7 GB.
+per_device_batch_size = 4
+gradient_accumulation_steps = 4
+learning_rate = 2e-4
+lr_scheduler = "cosine"
+warmup_ratio = 0.1
+epochs = 1
+logging_steps = 1
+save_steps = 3
+eval_steps = 6
+
+[mixture]
+"xlam:tool_call" = 30
+"xlam:abstain" = 10
+"squad2-train:answerable" = 20
+"squad2-train:unanswerable" = 20
+"gsm8k-train:answer" = 20
+
+[validation_mixture]
+"xlam:tool_call" = 6
+"xlam:abstain" = 2
+"squad2-train:answerable" = 4
+"squad2-train:unanswerable" = 4
+"gsm8k-train:answer" = 4
