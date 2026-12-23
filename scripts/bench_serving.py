@@ -11,8 +11,9 @@ Give exactly one of:
   --base-url       an already running OpenAI-compatible server. With tests/fake_openai_server.py this
                    exercises the client on a laptop without a GPU.
 
-Inputs (checked before anything is downloaded or started): the eval records and manifest restored by
-`uv run python -m llm_lab.artifacts`, and data/bench/adapter_probes.json.
+Inputs (checked before anything is downloaded or started): the eval records and manifest (rebuilt by
+scripts/prepare_data.py and scripts/make_eval_subset.py, or `uv run python -m llm_lab.artifacts restore`),
+and data/bench/adapter_probes.json.
 
 Steps: readiness (timed) -> check every adapter is really applied (output differs from base and between
 adapters) -> for each cell: warm-up, flush the prefix cache, measure -> save. --followup instead runs base
@@ -757,7 +758,7 @@ def check_engine_version(engine: str, version: str | None, cfg: dict) -> None:
 def load_inputs(args: argparse.Namespace) -> tuple[dict, dict]:
     """Eval records and adapter probes, checked before any download or server start. Exits with a clear message."""
     manifest_path, records_dir = Path(args.eval_manifest), Path(args.records_dir)
-    restore = "restore the pinned inputs first: uv run python -m llm_lab.artifacts"
+    restore = "build them with scripts/prepare_data.py and scripts/make_eval_subset.py, or restore them"
     if not manifest_path.is_file():
         sys.exit(f"eval manifest not found: {manifest_path} ({restore})")
     wanted = set(json.loads(manifest_path.read_text())["eval_ids"])

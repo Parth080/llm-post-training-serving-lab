@@ -7,6 +7,7 @@ using someone else's account. `.env.example` lists every key with a placeholder.
 Keys:
     LLM_LAB_HF_REPO            HF model repo that run outputs are published to (and restored from)
     HF_TOKEN                   Hugging Face token; the standard `huggingface_hub` login also works
+    LLM_LAB_INPUTS_REVISION    optional; repo revision of your uploaded inputs (`python -m llm_lab.artifacts upload`)
     KAGGLE_USERNAME            Kaggle account that owns the runner notebook and code bundle
     KAGGLE_API_TOKEN           Kaggle API token for that account
     LLM_LAB_KAGGLE_TOKEN_DATASET  optional private Kaggle dataset with the HF token (default: Kaggle Secrets)

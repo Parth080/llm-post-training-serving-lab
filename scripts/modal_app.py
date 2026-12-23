@@ -162,11 +162,15 @@ def _local_code_snapshot() -> tuple[str, str]:
         archive.unlink()
         (dest / "GIT_SHA").write_text(sha)
     sys.path.insert(0, str(ROOT / "src"))
-    from llm_lab.artifacts import restore_inputs
+    from llm_lab.artifacts import inputs_revision, restore_inputs
     from llm_lab.secrets_scan import scan_paths
 
     restore_inputs(
-        dest, _required_setting("LLM_LAB_HF_REPO"), metadata_only=True, cache_dir=ROOT / "artifacts" / "hf-cache"
+        dest,
+        _required_setting("LLM_LAB_HF_REPO"),
+        revision=inputs_revision(),
+        metadata_only=True,
+        cache_dir=ROOT / "artifacts" / "hf-cache",
     )
     findings = scan_paths([p for p in dest.rglob("*") if p.is_file()], dest)
     if findings:

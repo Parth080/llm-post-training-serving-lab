@@ -251,7 +251,7 @@ def main() -> None:
     )
     ap.add_argument("--wait", action="store_true", help="wait for the notebook, download its output, check the result")
     args = ap.parse_args()
-    from llm_lab.artifacts import DATA_VERSION
+    from llm_lab.artifacts import DATA_VERSION, inputs_revision
 
     user = settings.get("KAGGLE_USERNAME")
     hf_repo = settings.get("LLM_LAB_HF_REPO")
@@ -282,6 +282,7 @@ def main() -> None:
             "git_sha": sha,
             "envs": spec["envs"],
             "data_version": DATA_VERSION,
+            "inputs_revision": inputs_revision(),
             "commands": spec["commands"],
             "hf_repo": hf_repo,
             # The runner finds the token file by this name in the dataset's mount path under /kaggle/input.
