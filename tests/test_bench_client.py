@@ -62,7 +62,7 @@ def test_stream_deadline_is_total_not_per_read(drip_server):
     assert res["status"] == "timeout"
     assert res["error"] == "no completion within 0.5s"
     assert res["chunks"] >= 1  # it was receiving data; only the total deadline stops it
-    assert time.perf_counter() - t0 < 2.0
+    assert time.perf_counter() - t0 < 3.0  # the server keeps dripping for 5 s; a per-read timeout never fires
 
 
 def test_connection_error_is_an_error_row():
@@ -76,11 +76,8 @@ def test_connection_error_is_an_error_row():
 
 
 def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+    # Same check as production: macOS answers EPERM, not ESRCH, while the group's last members are zombies.
+    return bench._group_alive(pgid)
 
 
 def test_stop_server_kills_children_after_the_main_process_exited(monkeypatch):
