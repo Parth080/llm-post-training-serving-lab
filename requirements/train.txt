@@ -1,4 +1,4 @@
-# GPU training, sampling and evaluation stack (Linux, CUDA). Same pins as the Modal image and the
+# GPU training stack (Linux, CUDA); sampling and evaluation use requirements/vllm.txt. Same pins as the Modal image and the
 # Kaggle train environment; tests/test_requirements.py keeps the three in sync.
 #   uv venv .venv-train && uv pip install --python .venv-train -r requirements/train.txt
 #   uv pip install --python .venv-train --no-deps -e .

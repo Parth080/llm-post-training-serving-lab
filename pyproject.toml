@@ -17,6 +17,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "httpx==0.29.0",  # laptop runs of the benchmark client (on Kaggle it comes with vLLM)
+    "kaggle==2.2.6",  # the CLI that scripts/kaggle/launch.py drives
     "matplotlib==3.11.2",  # benchmark plots (laptop)
     "modal==1.5.5",  # same version as the CLI; `uv run modal run scripts/modal_app.py` publishes from this env
     "pytest==9.2.0",

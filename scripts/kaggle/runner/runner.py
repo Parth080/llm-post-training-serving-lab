@@ -232,11 +232,11 @@ def main() -> None:
         token = hf_token(job["token_dataset_slug"])
         step("secret")
         sys.path.insert(0, str(CODE / "src"))
-        from llm_lab.artifacts import DATA_VERSION, PUBLISHED_REVISION, restore_inputs
+        from llm_lab.artifacts import DATA_VERSION, restore_inputs
 
         if job["data_version"] != DATA_VERSION:
             raise RuntimeError(f"unsupported data version: {job['data_version']}")
-        revision = job.get("inputs_revision") or PUBLISHED_REVISION  # job files written before the setting existed
+        revision = job["inputs_revision"]
         restore_inputs(CODE, repo, revision=revision, token=token)
         step("records_verified", hf_revision=revision)
         pythons = {}

@@ -8,7 +8,8 @@ runs on the laptop.
 Jobs:
   sft-smoke-l4, sft-full, sft-rank8   run their GPU steps in order from this process, then publish
   sft-large                           spawn training (then evaluation) and return; publish later
-  sft-resume --run RUN                resume RUN from its newest checkpoint on the volume, then evaluate
+  sft-resume --run RUN                resume an SFT (16k, configs/sft.toml) run from its newest checkpoint
+                                      on the volume, then evaluate
   dpo-sample|dpo-smoke|dpo-train --run SFT_RUN
   dpo-v2-smoke|dpo-v2-train|dpo-large-train --run SFT_RUN
   grpo-smoke|grpo-train|grpo-large-train|grpo-large-false-refusal --run SFT_RUN
@@ -537,7 +538,10 @@ def _spawn_sft_large(job: str, run: str) -> None:
 
 
 def _spawn_sft_resume(job: str, run: str) -> None:
-    """Resume `run` from its newest complete checkpoint on the volume, then evaluate it."""
+    """Resume an SFT (16k) `run` from its newest complete checkpoint on the volume, then evaluate it.
+
+    The run identity includes the config digest, so a run trained from another config refuses to resume here.
+    """
     cfg = ["--config", f"{CODE_REMOTE}/configs/sft.toml", "--run-name", run]
     then = ["--stage", "sft", "--mode", "zero", "--adapter", _adapter(run)]
     call = train.spawn(cfg, run, then)

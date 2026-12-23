@@ -5,6 +5,7 @@
 
 # Large or generated files
 artifacts/
+/runs/
 # Inputs: split manifests are rebuilt bit-exactly by scripts/prepare_data.py; the small
 # id lists that configs reference are tracked.
 /data/*

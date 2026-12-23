@@ -57,7 +57,7 @@ Intervals use 2,000 paired bootstrap resamples of the same evaluation items ([co
 
 ### DPO over-refusal
 
-The first DPO recipe wrongly refused **46.6%** of answerable SQuAD questions. Abstention appeared on the preferred side of the reading pairs much more often than on the rejected side. The revised recipe balanced abstention direction per task, added a supervised loss on the chosen reply, and increased DPO beta from 0.10 to 0.25. Wrong refusals fell to **14.8%** after the combined changes. The pair builder now refuses to emit an unbalanced set ([dpo_pairs.py](src/llm_lab/dpo_pairs.py)).
+The first DPO recipe wrongly refused **46.6%** of answerable SQuAD questions. Abstention appeared on the preferred side of the reading pairs much more often than on the rejected side. The revised recipe balanced abstention direction per task, added a supervised loss on the chosen reply, and increased DPO beta from 0.10 to 0.25. Wrong refusals fell to **14.8%** after the combined changes. With `balance_abstain_direction` set, as in the DPO config, the pair builder refuses to emit an unbalanced set ([dpo_pairs.py](src/llm_lab/dpo_pairs.py)).
 
 ## Serving results
 
@@ -89,11 +89,12 @@ uv run ruff check . && uv run ruff format --check .
 ### Rebuild the data
 
 ```sh
+uv run hf auth login                       # xLAM is gated: accept its terms on Hugging Face first
 uv run python scripts/prepare_data.py      # pinned GSM8K, SQuAD v2, BFCL, MMLU, xLAM revisions
 uv run python scripts/make_eval_subset.py  # the frozen 7,909-item evaluation set
 ```
 
-xLAM is gated on Hugging Face: accept its terms and log in (`uv run hf auth login`) first, or pass `--skip-source xlam` to build without it. The build writes records to `artifacts/data/data-v1/` and id manifests to `data/manifests/data-v1/`. It is deterministic. `summary.json` lists each split's digest, and a complete build matches the one used for every result here:
+The build writes records to `artifacts/data/data-v1/` and id manifests to `data/manifests/data-v1/`. It is deterministic. `summary.json` lists each split's digest, and a complete build matches the one used for every result here:
 
 | Split | Items | Manifest SHA-256 (prefix) |
 | --- | ---: | --- |
@@ -102,35 +103,49 @@ xLAM is gated on Hugging Face: accept its terms and log in (`uv run hf auth logi
 | test | 16,642 | `288762c5ce27cf1c` |
 | regression | 1,140 | `11308780e1cc859a` |
 
-### Re-score saved predictions
+`prepare_data.py --skip-source xlam` builds everything else without the gated dataset, which is enough to check the pipeline. The evaluation subset and tool-use training need xLAM.
+
+### Re-score predictions
 
 ```sh
 uv run python scripts/rescore_predictions.py RUN_DIR --check --strict-abstention-reason
 ```
 
-This re-runs the verifier on a run's `predictions.jsonl`, fails if any verdict or metric differs from what was stored, and reports the strict abstention-reason pass rates.
+`RUN_DIR` is any folder written by `scripts/evaluate.py`. The script re-runs the verifier on its `predictions.jsonl`, fails if any verdict or metric differs from what was stored, and reports the strict abstention-reason pass rates.
 
 ### GPU: train and evaluate
 
-Three ways to run the GPU steps, all from the same scripts:
+The same scripts run in three places.
 
-- **Your own Linux GPU.** Create the environments from [requirements/](requirements/) (each file shows its install commands), then run the scripts directly. For example, SFT followed by evaluation:
+**Your own Linux GPU.** Create the environments from [requirements/](requirements/) (each file shows its install commands), then call the scripts directly. The smoke config trains on 100 examples in a few minutes; `configs/sft_large.toml` is the full run (about 2.8 GPU-hours on an L4). Both need a GPU with native BF16.
+
+```sh
+.venv-train/bin/python scripts/train_sft.py --config configs/sft_smoke_l4.toml --run-name sft-smoke --out-dir runs --no-hub
+.venv-vllm/bin/python scripts/evaluate.py --stage sft-smoke --mode zero --per-source 15 \
+    --adapter /tmp/llm-lab/ckpt/sft-smoke/final-adapter --out-dir runs
+```
+
+DPO adds `sample_policy.py` → `build_dpo_pairs.py` → `train_dpo.py`, and GRPO adds `select_grpo_prompts.py` → `train_grpo.py`. Each script's `--help` lists its inputs, and [configs/README.md](configs/README.md) gives the config for each published run.
+
+**Remote runners (Modal, Kaggle).** These run only committed, pushed code, scan the bundle for credentials, restore the data inputs from your Hugging Face model repo, and publish results back to it. Set up once:
+
+```sh
+cp .env.example .env                       # then fill in LLM_LAB_HF_REPO and the runner keys
+uv run hf repos create <your-hf-user>/<repo-name> --private
+uv run python -m llm_lab.artifacts upload  # verifies the local build, uploads it, prints the revision
+# add LLM_LAB_INPUTS_REVISION=<printed revision> to .env
+```
+
+- **[Modal](scripts/modal_app.py)** (L4) runs training and offline evaluation. After `uv run modal setup`, create the volume and copy the records once, then start a job:
   ```sh
-  .venv-train/bin/python scripts/train_sft.py --config configs/sft_large.toml --run-name sft-large --out-dir runs --no-hub
-  .venv-vllm/bin/python scripts/evaluate.py --stage sft --mode zero --adapter /tmp/llm-lab/ckpt/sft-large/final-adapter --out-dir runs
-  ```
-  DPO adds `sample_policy.py` → `build_dpo_pairs.py` → `train_dpo.py`, and GRPO adds `select_grpo_prompts.py` → `train_grpo.py`. Each script's `--help` lists its inputs.
-- **[Modal](scripts/modal_app.py)** (L4). Copy `.env.example` to `.env`, then publish the inputs once and create the volume:
-  ```sh
-  uv run python -m llm_lab.artifacts upload       # prints LLM_LAB_INPUTS_REVISION
   uv run modal volume create llm-post-training-serving-lab
   uv run modal volume put llm-post-training-serving-lab artifacts/data/data-v1/records /data/data-v1/records
   uv run modal run scripts/modal_app.py --job sft-smoke-l4
   ```
-  The app ships only committed, pushed code, scans it for credentials, and publishes results to `LLM_LAB_HF_REPO`. An optional monthly spend guard is described in `.env.example`.
-- **[Kaggle](scripts/kaggle/)** (T4, used for the serving benchmark). Set `KAGGLE_USERNAME`, `KAGGLE_API_TOKEN`, and `LLM_LAB_HF_REPO` in `.env`, give the runner notebook an `HF_API_TOKEN` Kaggle secret (or set `LLM_LAB_KAGGLE_TOKEN_DATASET`), then run `uv run python scripts/kaggle/launch.py serve-bench-smoke --wait`.
+  An optional monthly spend guard is described in `.env.example`.
+- **[Kaggle](scripts/kaggle/)** (T4) ran the serving benchmark. Set `KAGGLE_USERNAME` and `KAGGLE_API_TOKEN` in `.env`, and give the runner notebook an `HF_API_TOKEN` Kaggle secret (or set `LLM_LAB_KAGGLE_TOKEN_DATASET`). `uv run python scripts/kaggle/launch.py eval-base-smoke --wait` evaluates the base model on a small slice. The `serve-bench` jobs also need the adapters listed in `configs/bench.toml` in your repo under `adapters/<run>/`.
 
-Settings are read from the environment or a gitignored `.env`; [.env.example](.env.example) documents every key. No account, repo id, or credential is written in the code.
+Settings are read from the environment or a gitignored `.env`; [.env.example](.env.example) documents every key. Hugging Face credentials come from `hf auth login` or an exported `HF_TOKEN`. No account, repo id, or credential is written in the code.
 
 ## Models and artifacts
 

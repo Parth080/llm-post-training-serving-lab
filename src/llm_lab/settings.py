@@ -6,7 +6,7 @@ using someone else's account. `.env.example` lists every key with a placeholder.
 
 Keys:
     LLM_LAB_HF_REPO            HF model repo that run outputs are published to (and restored from)
-    HF_TOKEN                   Hugging Face token; the standard `huggingface_hub` login also works
+    HF_TOKEN                   Hugging Face token, from the shell environment or `hf auth login` (never from .env)
     LLM_LAB_INPUTS_REVISION    optional; repo revision of your uploaded inputs (`python -m llm_lab.artifacts upload`)
     KAGGLE_USERNAME            Kaggle account that owns the runner notebook and code bundle
     KAGGLE_API_TOKEN           Kaggle API token for that account
@@ -62,6 +62,7 @@ def account_values(path: Path = ENV_FILE) -> list[str]:
     env = _dotenv(path)
     values: set[str] = set()
     for key, value in env.items():
+        # Older local .env files named Kaggle accounts LLM_LAB_KAGGLE_USER*; keep checking those values too.
         if not value or not (key in _ACCOUNT_KEYS or key.startswith(("LLM_LAB_KAGGLE_USER", "KAGGLE_USERNAME"))):
             continue
         values.add(value)

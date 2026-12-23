@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -251,6 +252,8 @@ def main() -> None:
     )
     ap.add_argument("--wait", action="store_true", help="wait for the notebook, download its output, check the result")
     args = ap.parse_args()
+    if shutil.which("kaggle") is None:
+        sys.exit("the Kaggle CLI is not on PATH: run this through `uv run` after `uv sync` (it is a dev dependency)")
     from llm_lab.artifacts import DATA_VERSION, inputs_revision
 
     user = settings.get("KAGGLE_USERNAME")
