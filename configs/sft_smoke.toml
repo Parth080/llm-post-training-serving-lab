@@ -1,5 +1,6 @@
-# SFT smoke run: ~100 examples, proves training, checkpoint upload, resume and adapter loading.
-# Kept separate from the full config on purpose.
+# SFT smoke run on a Kaggle T4 (scripts/kaggle/launch.py sft-smoke): 100 examples, 4-bit QLoRA in fp16.
+# Proves training, checkpoint upload to HF, resume from HF after local state is wiped, and adapter loading
+# in vLLM. Kept separate from the full configs on purpose.
 name = "sft-smoke"
 data_version = "data-v1"
 seed = 20261219

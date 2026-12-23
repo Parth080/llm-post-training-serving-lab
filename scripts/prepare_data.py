@@ -1,11 +1,19 @@
-"""Build task records, split manifests and the leakage report from pinned sources.
+"""Build task records, split manifests and the leakage report from pinned public datasets.
 
-    uv run python scripts/prepare_data.py                    # everything (xLAM needs accepted terms)
-    uv run python scripts/prepare_data.py --skip-source xlam # build without a source, recorded as skipped
+    uv run python scripts/prepare_data.py [--config FILE] [--cache-dir DIR] [--skip-source xlam]
 
-Outputs:
-    artifacts/data/<version>/records/<split>.jsonl  full records (gitignored; regenerable)
-    data/manifests/<version>/<split>.jsonl          id, source, group, digest per item (private HF)
+    uv run python scripts/prepare_data.py                     # everything (xLAM needs accepted terms on HF)
+    uv run python scripts/prepare_data.py --skip-source xlam  # without xLAM, recorded as skipped
+
+Every source is pinned to a revision and its raw row count is checked (configs/data.toml), so the
+outputs are bit-identical on every machine; summary.json records the digests to compare against.
+Only xLAM can be skipped: it is a gated dataset (accept its terms on Hugging Face and log in), while
+every other source is either an evaluation set or a training pool the configs cannot do without. A
+build without xLAM differs from data-v1 and is only useful for looking around.
+
+Outputs (both gitignored, rebuilt by this script):
+    artifacts/data/<version>/records/<split>.jsonl  full records
+    data/manifests/<version>/<split>.jsonl          id, source, group, digest per item
     data/manifests/<version>/summary.json           config, sources, counts, leak report, file digests
     data/manifests/<version>/contamination_dropped.jsonl
 """
@@ -30,10 +38,14 @@ from llm_lab.records import TaskRecord
 ROOT = Path(__file__).resolve().parents[1]
 
 
+SKIPPABLE_SOURCES = ("xlam",)  # see the module docstring
+READ_CHUNK_BYTES = 1 << 20
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
+        for chunk in iter(lambda: f.read(READ_CHUNK_BYTES), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -43,6 +55,7 @@ def canonical_json(record: TaskRecord) -> str:
 
 
 def load_rows(path: Path) -> list[dict]:
+    """Rows of a parquet, JSON-array or JSON-lines source file."""
     if path.suffix == ".parquet":
         return pq.read_table(path).to_pylist()
     text = path.read_text(encoding="utf-8")
@@ -52,14 +65,21 @@ def load_rows(path: Path) -> list[dict]:
 
 
 def cap(records: list[TaskRecord], n: int, seed: int) -> list[TaskRecord]:
+    """A deterministic hash-ordered sample of `n` records (the same on every machine)."""
     return sorted(records, key=lambda r: short_hash(str(seed), r.id))[:n]
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=str(ROOT / "configs" / "data.toml"))
-    ap.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf-cache"))
-    ap.add_argument("--skip-source", action="append", default=[], help="source key to leave out (recorded)")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=str(ROOT / "configs" / "data.toml"), help="data config (version, caps, seed)")
+    ap.add_argument("--cache-dir", default=str(ROOT / "artifacts" / "hf-cache"), help="download cache for sources")
+    ap.add_argument(
+        "--skip-source",
+        action="append",
+        default=[],
+        choices=SKIPPABLE_SOURCES,
+        help="leave out a gated source (recorded in summary.json); repeatable",
+    )
     args = ap.parse_args()
     cfg = tomllib.loads(Path(args.config).read_text())
     seed, version = cfg["seed"], cfg["version"]

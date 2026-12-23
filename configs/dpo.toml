@@ -1,4 +1,7 @@
-# DPO from the SFT adapter (Modal L4). The prompt mix excludes every item SFT trained on.
+# First DPO recipe, kept because its failure is documented: it over-refused (wrong refusals on answerable
+# SQuAD went from 8.0% for SFT to 46.6%). configs/dpo_v2.toml is the DPO recipe behind the results.
+# Starts from the SFT (16k) adapter on a Modal L4. The prompt mix excludes every item SFT trained on;
+# sample_policy.py drops 1 of the 5,000 as too long, leaving the 4,999 in data/dpo/prompts-v1.txt.
 name = "dpo"
 seed = 20261220
 sft_config = "configs/sft.toml"   # model, data version and the SFT mixture to exclude

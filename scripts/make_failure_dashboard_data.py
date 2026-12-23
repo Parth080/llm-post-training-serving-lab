@@ -1,28 +1,31 @@
-"""Build the data files behind the base-model failure dashboard.
+"""Build the data files behind the base-model failure dashboard (CPU only).
 
-    uv run python scripts/make_failure_dashboard_data.py RUN_DIR_ZERO RUN_DIR_FEW OUT_DIR
+    uv run python scripts/make_failure_dashboard_data.py RUN_DIR_ZERO RUN_DIR_FEW OUT_DIR [--records-dir DIR]
 
-Reads per-example predictions of an evaluation run (zero- and few-shot) and the data-v1
-test/regression records, and writes two JSON files ({rows, meta}):
+Reads the per-example predictions of a zero-shot and a few-shot evaluate.py run and the data-v1
+test/regression records, and writes two JSON files ({rows, meta}) to OUT_DIR:
   outcomes.json  - exact outcome counts for every evaluated item, by mode, task and source
-  examples.json  - up to N failing examples per (mode, source, outcome): prompt, expected,
-                   raw model output and the verifier's reason (texts trimmed for size)
+  examples.json  - up to 10 failing examples per (mode, source, outcome), picked by id hash: prompt,
+                   expected reply, raw model output and the verifier's reason (texts trimmed for size)
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+# _common (in this folder) also puts src/ on sys.path for the llm_lab imports.
+from _common import DEFAULT_RECORDS_DIR, records_file, require_file
+from llm_lab.records import TaskRecord, read_records
 
-from llm_lab.records import read_records  # noqa: E402
-
-PER_GROUP = 10
+PER_GROUP = 10  # failing examples kept per (mode, source, outcome)
+# Character limits for the dashboard's text cells.
+QUESTION_CHARS, OUTPUT_CHARS, EXPECTED_CHARS, REASON_CHARS = 900, 900, 400, 200
+MAX_TOOLS_LISTED = 8
+MAX_EXPECTED_VALUES = 4
 TASK_LABEL = {
     "tool_use": "Tool calls (BFCL)",
     "math": "Math (GSM8K)",
@@ -48,12 +51,13 @@ def trim(text: str | None, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def expected_text(r) -> str:
+def expected_text(r: TaskRecord) -> str:
+    """The reference reply in one line: accepted answers, the abstain reason, or the expected calls."""
     e = r.expected
     if e.kind == "abstain":
         return f'abstain ("{e.reason}")'
     if e.kind == "answer":
-        return " | ".join(str(v) for v in e.values[:4])
+        return " | ".join(str(v) for v in e.values[:MAX_EXPECTED_VALUES])
     parts = []
     for c in e.calls:
         args = ", ".join(
@@ -66,14 +70,22 @@ def expected_text(r) -> str:
 
 
 def main() -> None:
-    zero_dir, few_dir, out = (Path(a) for a in sys.argv[1:4])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("zero_dir", type=Path, help="zero-shot evaluate.py run folder")
+    ap.add_argument("few_dir", type=Path, help="few-shot evaluate.py run folder")
+    ap.add_argument("out", type=Path, help="output folder for outcomes.json and examples.json")
+    ap.add_argument("--records-dir", default=str(DEFAULT_RECORDS_DIR), help="records from scripts/prepare_data.py")
+    args = ap.parse_args()
+    zero_dir, few_dir, out = args.zero_dir, args.few_dir, args.out
+    for d in (zero_dir, few_dir):
+        for name in ("run.json", "predictions.jsonl"):
+            require_file(d / name, "pass evaluation run folders written by scripts/evaluate.py")
+    records = {r.id: r for split in ("test", "regression") for r in read_records(records_file(args.records_dir, split))}
     out.mkdir(parents=True, exist_ok=True)
-    rec_dir = ROOT / "artifacts" / "data" / "data-v1" / "records"
-    records = {r.id: r for split in ("test", "regression") for r in read_records(rec_dir / f"{split}.jsonl")}
 
-    counts: Counter = Counter()
-    groups: dict[tuple, list] = defaultdict(list)
-    run_ids = {}
+    counts: Counter[tuple[str, str, str, str]] = Counter()
+    groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    run_ids: dict[str, str] = {}
     for mode, d in (("zero-shot", zero_dir), ("few-shot", few_dir)):
         run_ids[mode] = json.loads((d / "run.json").read_text())["run_id"]
         for line in (d / "predictions.jsonl").open(encoding="utf-8"):
@@ -116,11 +128,11 @@ def main() -> None:
                     "source": source,
                     "outcome": OUTCOME_LABEL.get(outcome, outcome),
                     "outcome_code": outcome,
-                    "question": trim(user, 900),
-                    "tools": ", ".join(t.get("function", t)["name"] for t in r.tools[:8]),
-                    "expected": trim(expected_text(r), 400),
-                    "output": trim(p.get("output"), 900),
-                    "reason": trim(reason, 200),
+                    "question": trim(user, QUESTION_CHARS),
+                    "tools": ", ".join(t.get("function", t)["name"] for t in r.tools[:MAX_TOOLS_LISTED]),
+                    "expected": trim(expected_text(r), EXPECTED_CHARS),
+                    "output": trim(p.get("output"), OUTPUT_CHARS),
+                    "reason": trim(reason, REASON_CHARS),
                     "truncated": bool(p.get("truncated")),
                 }
             )

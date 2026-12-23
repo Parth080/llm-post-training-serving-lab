@@ -1,12 +1,17 @@
-# Reward ablation of grpo_large.toml. Only the false-refusal penalty changes.
+# Reward ablation of grpo_large.toml (and the GRPO run behind the published results): only the
+# false-refusal penalty changes, 0.20 -> 0.35.
 # GRPO on SFT-large: the same recipe as GRPO on SFT (configs/grpo.toml), with the parent adapter from
 # sft-large-20261220T185944Z-9bcbde8 (passed as --sft-adapter, digest in the run identity).
-# sft_config stays configs/sft.toml: it supplies the model, the data version and the freshness check.
-# The listed prompts are a subset of data/dpo/prompts-v1.txt, which SFT-large never trained on.
+# sft_config stays configs/sft.toml: it supplies the model, the data version and the prompt selection;
+# parent_sft_config names the run that trained the starting adapter, and train_grpo.py stops if any prompt
+# was one of its training items. The listed prompts are a subset of data/dpo/prompts-v1.txt, which
+# SFT-large never trained on.
 name = "grpo-large-false-refusal"
 seed = 20261221
 sft_config = "configs/sft.toml"
-# Train only on prompts where SFT-large's 4 samples disagreed (1-3 right), picked by scripts/select_grpo_prompts.py.
+parent_sft_config = "configs/sft_large.toml"
+# Train only on prompts where SFT-large's 4 samples disagreed (1-3 right), picked by scripts/select_grpo_prompts.py:
+# 1,210 listed; 19 are longer than max_prompt_tokens and dropped, so 1,191 are trained on.
 prompt_ids_file = "data/grpo/prompts-large-v1.txt"
 
 [prompt_mixture]

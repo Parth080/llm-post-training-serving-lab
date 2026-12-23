@@ -2,12 +2,16 @@
 # adapter from sft-large-20261220T185944Z-9bcbde8 and pairs built from SFT-large's own samples.
 # The parent is passed as --sft-adapter, and its weight digest is part of the run identity.
 # sft_config stays configs/sft.toml: it supplies the model, the data version and the prompt selection.
-# The 4,999 prompts are fresh for SFT and were excluded from SFT-large's training (exclude_ids_file).
+# The 4,999 sampled prompts are fresh for SFT and were excluded from SFT-large's training (exclude_ids_file);
+# sample_policy.py checks that against parent_sft_config and stops on any overlap.
 name = "dpo-large"
 seed = 20261220
 sft_config = "configs/sft.toml"
+parent_sft_config = "configs/sft_large.toml"   # the run that trained --adapter / --sft-adapter
 
-[prompt_mixture]             # same 4,999 prompts as DPO on SFT (data/dpo/prompts-v1.txt), re-sampled from SFT-large
+# The same 5,000 prompts as dpo.toml. One is longer than max_prompt_tokens and dropped by sample_policy.py (it
+# is also an SFT-large training item), so the 4,999 of data/dpo/prompts-v1.txt are re-sampled from SFT-large.
+[prompt_mixture]
 "xlam:tool_call" = 1500
 "xlam:abstain" = 500
 "squad2-train:answerable" = 1000

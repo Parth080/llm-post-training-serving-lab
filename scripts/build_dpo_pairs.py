@@ -1,6 +1,10 @@
-"""Grade policy samples and build the DPO pair set (runs on the laptop, CPU only).
+"""Grade policy samples and build the DPO pair set (CPU only).
 
-    uv run python scripts/build_dpo_pairs.py --config configs/dpo.toml --samples PATH/samples.jsonl --out-dir DIR
+    uv run python scripts/build_dpo_pairs.py --config CONFIG --samples FILE --out-dir DIR [--records-dir DIR]
+
+CONFIG is the DPO config the samples were drawn with (configs/dpo_v2.toml, dpo_large.toml, ...); its
+[pairs] table sets the caps, the length limit and whether abstain directions are balanced. FILE is the
+samples.jsonl written by scripts/sample_policy.py.
 
 Writes <out-dir>/pairs.jsonl and <out-dir>/summary.json:
 - how the policy did on the sampled prompts (outcome counts over all samples)
@@ -12,37 +16,37 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import tomllib
 from collections import Counter
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from llm_lab.dpo_pairs import (  # noqa: E402
+# _common (in this folder) also puts src/ on sys.path for the llm_lab imports.
+from _common import DEFAULT_RECORDS_DIR, ROOT, records_file, require_file
+from llm_lab.dpo_pairs import (
+    Pair,
     assert_direction_balanced,
     balance_abstain_direction,
     direction_counts,
     pairs_for_record,
     select_balanced,
 )
-from llm_lab.records import read_records  # noqa: E402
-from llm_lab.sft_data import render_prompt  # noqa: E402
-from llm_lab.verify import ModelOutput, verify  # noqa: E402
+from llm_lab.records import read_records
+from llm_lab.sft_data import render_prompt
+from llm_lab.verify import ModelOutput, verify
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--samples", required=True)
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--records-dir", default=str(ROOT / "artifacts" / "data" / "data-v1" / "records"))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True, help="DPO config the samples were drawn with")
+    ap.add_argument("--samples", required=True, help="samples.jsonl from scripts/sample_policy.py")
+    ap.add_argument("--out-dir", required=True, help="pairs.jsonl and summary.json are written here")
+    ap.add_argument("--records-dir", default=str(DEFAULT_RECORDS_DIR), help="records from scripts/prepare_data.py")
     args = ap.parse_args()
     cfg = tomllib.loads(Path(args.config).read_text())
     sft = tomllib.loads((ROOT / cfg["sft_config"]).read_text())
     pc = cfg["pairs"]
-    records = {r.id: r for r in read_records(Path(args.records_dir) / "train.jsonl")}
+    samples_path = require_file(args.samples, "sample the policy first with scripts/sample_policy.py")
+    records = {r.id: r for r in read_records(records_file(args.records_dir, "train"))}
 
     from transformers import AutoTokenizer
 
@@ -51,7 +55,7 @@ def main() -> int:
     policy_outcomes: Counter = Counter()
     truncated_samples = 0
     candidates = []
-    with open(args.samples, encoding="utf-8") as f:
+    with open(samples_path, encoding="utf-8") as f:
         rows = [json.loads(line) for line in f if line.strip()]
     for row in rows:
         rec = records[row["id"]]
@@ -62,7 +66,8 @@ def main() -> int:
             rec, row["samples"], seed=cfg["seed"], max_pairs=pc["max_pairs_per_prompt"], synthetic=pc["synthetic"]
         )
 
-    def fits(p) -> bool:
+    def fits(p: Pair) -> bool:
+        # prompt + longer reply + the end token TRL appends must fit; over-long pairs are dropped, never cut.
         n_prompt = len(tok(render_prompt(tok, records[p.record_id]), add_special_tokens=False)["input_ids"])
         longest = max(len(tok(t, add_special_tokens=False)["input_ids"]) for t in (p.chosen, p.rejected))
         return n_prompt + longest + 1 <= pc["max_length"]

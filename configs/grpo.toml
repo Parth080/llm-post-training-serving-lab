@@ -1,8 +1,9 @@
-# GRPO from the SFT adapter (Modal L4). Prompts exclude every item SFT trained on.
+# GRPO from the SFT (16k) adapter on a Modal L4. Prompts exclude every item SFT trained on.
 name = "grpo"
 seed = 20261221
 sft_config = "configs/sft.toml"
-# Train only on prompts where SFT's 4 samples disagreed (1-3 right): 1,285 items. Others give no signal.
+# Train only on prompts where SFT's 4 samples disagreed (1-3 right): 1,285 listed; 22 are longer than
+# max_prompt_tokens and dropped, so 1,263 are trained on. Prompts with 0 or 4 right give no signal.
 prompt_ids_file = "data/grpo/prompts-v1.txt"
 
 [prompt_mixture]

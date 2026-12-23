@@ -1,31 +1,40 @@
-"""Build the run registry (docs/RUNS.md + docs/runs.json) from the run records on the laptop.
+"""Build the run registry (docs/RUNS.md + docs/runs.json) from the downloaded run records (CPU only).
 
     uv run python scripts/make_run_registry.py
 
 Reads every job folder downloaded from Modal (artifacts/modal/jobs/*) and Kaggle
-(artifacts/kaggle/jobs/*). For each run it lists stage, status, code version, config, data
-(mixture counts, pair/prompt files with digests), parent checkpoint, steps, peak memory, GPU time,
-estimated cost, the headline scores, and where every file lives in the HF model repo. Nothing is
-typed by hand, so every number traces back to a record.
+(artifacts/kaggle/jobs/*). For each run it lists stage, status, platform and GPU, code version,
+config, data (mixture counts, pair/prompt files with digests), parent checkpoint, steps, peak memory,
+GPU time, the headline scores, and where every file lives in the HF model repo. Nothing is typed by
+hand, so every number traces back to a record.
+
+Costs: runs.json and RUNS.md carry GPU time only (any `usd*` field is stripped). When job records
+include a cost estimate, a per-job table is written to artifacts/costs.md, which is gitignored.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 HF = "hf:"  # relative location in the project's HF model repo (repo id kept out of committed files)
+# Folder of downloaded job records per platform (written by scripts/modal_app.py and scripts/kaggle/launch.py).
+JOB_ROOTS = (("modal", ROOT / "artifacts" / "modal" / "jobs"), ("kaggle", ROOT / "artifacts" / "kaggle" / "jobs"))
+COSTS_FILE = ROOT / "artifacts" / "costs.md"  # gitignored: dollar figures never go into tracked files
 
 
-def load(p: Path) -> dict:
+def load(p: Path) -> dict[str, Any]:
     return json.loads(p.read_text())
 
 
-def headline(metrics_path: Path) -> dict:
+def headline(metrics_path: Path) -> dict[str, Any]:
+    """The registry's score columns from an evaluate.py metrics.json (None where a slice is absent)."""
     s = load(metrics_path)["slices"]
 
-    def v(*ks):
+    def v(*ks: str) -> Any:
         x = s
         for k in ks:
             x = x.get(k) if isinstance(x, dict) else None
@@ -40,13 +49,14 @@ def headline(metrics_path: Path) -> dict:
         "squad_unans_recall": v("source:squad2-dev", "abstention", "unanswerable_recall"),
         "squad_false_refusal": v("source:squad2-dev", "abstention", "false_refusal_rate"),
         "mmlu": v("task:regression", "pass_rate"),
-        "n": v("all", "n") if False else s["all"]["n"],
+        "n": s["all"]["n"],
     }
 
 
-def collect() -> list[dict]:
+def collect() -> list[dict[str, Any]]:
+    """One entry per run (train, eval, sample, bench) plus one per job with recorded GPU time."""
     entries = []
-    for platform, base in (("modal-L4", ROOT / "artifacts/modal/jobs"), ("kaggle-T4", ROOT / "artifacts/kaggle/jobs")):
+    for platform, base in JOB_ROOTS:
         for job_dir in sorted(p for p in base.glob("*") if p.is_dir()):
             job = job_dir.name
             jrec = (
@@ -55,7 +65,13 @@ def collect() -> list[dict]:
                 else (load(job_dir / "job_status.json") if (job_dir / "job_status.json").exists() else {})
             )
             for run_dir in sorted((job_dir / "runs").glob("*")) if (job_dir / "runs").exists() else []:
-                e: dict = {"platform": platform, "job": job, "run": run_dir.name, "hf_run": f"{HF}/runs/{run_dir.name}"}
+                e: dict[str, Any] = {
+                    "platform": platform,
+                    "gpu": jrec.get("gpu"),  # Modal job records name the GPU; otherwise the run's device below
+                    "job": job,
+                    "run": run_dir.name,
+                    "hf_run": f"{HF}/runs/{run_dir.name}",
+                }
                 train_runs = sorted(run_dir.glob("run-*.json"))
                 if (run_dir / "metrics.json").exists():
                     r = load(run_dir / "run.json")
@@ -109,6 +125,8 @@ def collect() -> list[dict]:
                                 )
                                 if k in data
                             },
+                            # SFT drops over-long examples, so fewer are trained on than the mixture samples.
+                            "train_examples": (data.get("train") or {}).get("kept"),
                             "final_eval_loss": (last.get("final_eval") or {}).get("eval_loss"),
                             "reference": last.get("reference_method") or (last.get("kl") or {}).get("reference"),
                             "first_started_utc": first.get("started_utc"),
@@ -140,6 +158,9 @@ def collect() -> list[dict]:
                     )
                 else:
                     continue
+                if not e["gpu"]:
+                    device_record = train_runs[-1] if train_runs else run_dir / "run.json"
+                    e["gpu"] = load(device_record).get("device") if device_record.exists() else None
                 pub = jrec.get("published") or {}
                 if pub.get("adapter") and e.get("kind") == "train":
                     e["hf_adapter"] = f"{HF}/{pub['adapter']}"
@@ -151,6 +172,7 @@ def collect() -> list[dict]:
                     {
                         "kind": "job",
                         "platform": platform,
+                        "gpu": jrec.get("gpu"),
                         "job": job,
                         "gpu_seconds": jrec["gpu_seconds"],
                         "usd_estimate": jrec.get("usd_estimate"),
@@ -161,14 +183,41 @@ def collect() -> list[dict]:
     return entries
 
 
-def fmt(x, nd=3):
+def fmt(x: Any, nd: int = 3) -> str:
     return "—" if x is None else (f"{x:.{nd}f}" if isinstance(x, float) else str(x))
 
 
-def main() -> None:
-    entries = collect()
+def where(e: dict[str, Any]) -> str:
+    """Platform plus GPU when known, e.g. "modal (L4)"."""
+    return f"{e['platform']} ({e['gpu']})" if e.get("gpu") else e["platform"]
 
-    def without_costs(x):
+
+def write_costs(jobs: list[dict[str, Any]]) -> bool:
+    """Per-job cost estimates to the gitignored COSTS_FILE, only for jobs whose record has one."""
+    priced = [e for e in jobs if e.get("usd_estimate") is not None]
+    if not priced:
+        return False
+    lines = [
+        "# Estimated GPU cost per job (local only: this file is gitignored)",
+        "",
+        "| Job | GPU seconds | Est. USD |",
+        "|---|---|---|",
+        *(f"| {e['job']} | {e['gpu_seconds']:,.0f} | {fmt(e['usd_estimate'])} |" for e in priced),
+        f"| **Total ({len(priced)} of {len(jobs)} jobs priced)** | **{sum(e['gpu_seconds'] for e in priced):,.0f}** | "
+        f"**{sum(e['usd_estimate'] for e in priced):.2f}** |",
+    ]
+    COSTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    COSTS_FILE.write_text("\n".join(lines) + "\n")
+    return True
+
+
+def main() -> None:
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    entries = collect()
+    if not entries:
+        raise SystemExit("no run records under artifacts/modal/jobs or artifacts/kaggle/jobs: download the jobs first")
+
+    def without_costs(x: Any) -> Any:
         if isinstance(x, dict):
             return {k: without_costs(v) for k, v in x.items() if "usd" not in k.lower()}
         if isinstance(x, list):
@@ -194,9 +243,12 @@ def main() -> None:
         if e.get("kind") != "train":
             continue
         d = e.get("data") or {}
+        sampled = sum(d["train_mixture"].values()) if d.get("train_mixture") else None
         data = (
-            f"{sum(d['train_mixture'].values()):,} SFT items"
-            if d.get("train_mixture")
+            f"{e['train_examples']:,} SFT examples ({sampled:,} sampled)"
+            if sampled and e.get("train_examples") is not None
+            else f"{sampled:,} SFT items sampled"
+            if sampled
             else f"{d['pairs']:,} DPO pairs"
             if d.get("pairs")
             else f"{d.get('prompts', 0):,} GRPO prompts"
@@ -205,7 +257,7 @@ def main() -> None:
         )
         parent = Path(str(e["parent"])).parent.name if e.get("parent") and e["parent"] != "None" else "base"
         lines.append(
-            f"| [{e['run']}]({e['hf_run']}) | {e['stage']} | {e['platform']} | {e['status']} | {e['git_sha']} | "
+            f"| [{e['run']}]({e['hf_run']}) | {e['stage']} | {where(e)} | {e['status']} | {e['git_sha']} | "
             f"{fmt(e.get('global_step'))} | {parent} | {data} | {fmt(e.get('peak_vram_gib'), 1)} GiB | "
             f"{fmt(e.get('final_eval_loss'))} |"
         )
@@ -250,37 +302,32 @@ def main() -> None:
                 f"- [{e['run']}]({e['hf_run']}): {e['n_prompts']:,} prompts, {e['generated_tokens']:,} tokens "
                 f"generated, mixture `{json.dumps(e['prompt_mixture'])}`"
             )
-    lines += ["", "## GPU time (Modal jobs)", "", "| Job | GPU seconds | GPU hours |", "|---|---|---|"]
-    total_s = 0.0
-    cost_lines = [
-        "# Modal cost per job (private: not committed)",
-        "",
-        "| Job | GPU seconds | Est. USD |",
-        "|---|---|---|",
-    ]
-    total_usd = 0.0
-    for e in entries:
-        if e.get("kind") == "job":
-            total_s += e["gpu_seconds"]
-            total_usd += e["usd_estimate"] or 0
-            lines.append(f"| {e['job']} | {e['gpu_seconds']:,.0f} | {e['gpu_seconds'] / 3600:.2f} |")
-            cost_lines.append(f"| {e['job']} | {e['gpu_seconds']:,.0f} | {fmt(e['usd_estimate'])} |")
+    jobs = [e for e in entries if e.get("kind") == "job"]
     lines += [
-        f"| **Total recorded** | **{total_s:,.0f}** | **{total_s / 3600:.2f}** |",
         "",
-        "Recorded GPU time comes from each GPU step's own record. Steps that ran before step records existed, "
-        "or were cancelled mid-run, are not in this total: the first 15 minutes of training of "
-        "`sft-full-20261220T124903Z-f444c73` (cancelled at step 200) and its two base scorings (850 s).",
+        "## GPU time per job",
+        "",
+        "| Job | Platform | GPU seconds | GPU hours | Note |",
+        "|---|---|---|---|---|",
+        *(
+            f"| {e['job']} | {where(e)} | {e['gpu_seconds']:,.0f} | {e['gpu_seconds'] / 3600:.2f} | {fmt(e['note'])} |"
+            for e in jobs
+        ),
+    ]
+    total_s = sum(e["gpu_seconds"] for e in jobs)
+    lines += [
+        f"| **Total recorded** | | **{total_s:,.0f}** | **{total_s / 3600:.2f}** | |",
+        "",
+        "Recorded GPU time comes from each GPU step's own record. A step that was cancelled mid-run, or ran "
+        "before step records existed, has no record and is not in this total.",
         "",
     ]
-    cost_lines.append(f"| **Total recorded** | **{total_s:,.0f}** | **{total_usd:.2f}** |")
-    private = ROOT / "artifacts" / "costs.md"  # gitignored; uploaded only to the private HF repo
-    private.parent.mkdir(parents=True, exist_ok=True)
-    private.write_text("\n".join(cost_lines) + "\n")
     (docs / "RUNS.md").write_text("\n".join(lines))
+    wrote_costs = write_costs(jobs)
     print(
         f"{sum(e.get('kind') == 'train' for e in entries)} training, {sum(e.get('kind') == 'eval' for e in entries)} "
         f"eval, {sum(e.get('kind') == 'sample' for e in entries)} sampling runs"
+        + (f"; cost estimates in {COSTS_FILE.relative_to(ROOT)}" if wrote_costs else "")
     )
 
 

@@ -1,18 +1,26 @@
-"""Export the synthetic verifier fixtures to artifacts/verifier-fixtures/.
+"""Synthetic verifier fixtures: a handful of task records and model outputs with the outcome the verifier
+must assign to each (valid, wrong, malformed and adversarial replies).
 
-The fixtures are synthetic (CC0), so they can be shipped. Each case is a model output
-paired with the outcome the verifier must assign. Run from the repo root:
+This module is the source of truth for the verifier tests: tests/conftest.py imports `recs` and
+tests/test_verifier_cases.py imports `cases`. The fixtures are written by hand for this repository
+(released as CC0) and contain no dataset text. Running the script also exports them as JSON lines to
+artifacts/verifier-fixtures/ (gitignored), for inspecting the cases or checking another verifier:
 
     uv run python scripts/make_verifier_fixtures.py
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def SRC(oid):
+def fixture_source(oid: str) -> dict[str, str]:
+    """The `source` block of a fixture record."""
     return {
         "dataset": "synthetic/fixtures",
         "revision": "v1",
@@ -57,7 +65,7 @@ ROLL = {
     },
 }
 CTX = "The Eiffel Tower was completed in 1889 for the World's Fair in Paris. It is 330 metres tall."
-recs = [
+recs: list[dict[str, Any]] = [
     {
         "id": "fx/tool/weather",
         "task": "tool_use",
@@ -154,19 +162,22 @@ recs = [
     },
 ]
 for r in recs:
-    r.update({"schema_version": "task-record/1", "source": SRC(r["id"]), "verifier_version": "verifier/1"})
+    r.update({"schema_version": "task-record/1", "source": fixture_source(r["id"]), "verifier_version": "verifier/1"})
     r.setdefault("tools", [])
 
 
-def J(o):
+def J(o: Any) -> str:
+    """A model reply as JSON text (short name: the case table below uses it a lot)."""
     return json.dumps(o, ensure_ascii=False)
 
 
-def call(calls):
+def call(calls: list[dict[str, Any]]) -> str:
+    """A contract-shaped tool-call reply."""
     return J({"type": "tool_call", "calls": calls})
 
 
-cases = [
+# (category, case name, record id, model output, outcome the verifier must assign)
+cases: list[tuple[str, str, str, dict[str, Any], str]] = [
     # ---- valid
     (
         "valid",
@@ -531,6 +542,7 @@ cases = [
 
 
 def main() -> None:
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     target = ROOT / "artifacts" / "verifier-fixtures"
     target.mkdir(parents=True, exist_ok=True)
     with (target / "records.jsonl").open("w", encoding="utf-8") as f:

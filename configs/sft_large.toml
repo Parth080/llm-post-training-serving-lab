@@ -1,6 +1,7 @@
-# SFT-large: the data-scaling run. Same recipe as configs/sft.toml, about 2.6x the data.
-# Uses every train item except the 4,999 prompts reserved for DPO/GRPO, with SQuAD unanswerable
-# capped so abstentions stay at ~21% (the share that worked; ~30% made the smoke run over-refuse).
+# SFT-large (41k): the data-scaling run and the SFT adapter behind the published results. Same recipe as
+# SFT (16k), configs/sft.toml, with about 2.6x the data: every usable train item except the 4,999 prompts
+# reserved for DPO/GRPO (exclude_ids_file), with SQuAD unanswerable capped (6,248 of 8,586) so abstentions
+# stay at ~21% (the share that worked; ~30% made the smoke run over-refuse).
 name = "sft-large"
 data_version = "data-v1"
 seed = 20261219
@@ -27,17 +28,18 @@ lr_scheduler = "cosine"
 warmup_ratio = 0.03
 epochs = 1
 logging_steps = 20
-save_steps = 200               # ~12 min on an L4
+save_steps = 200               # ~14 min on an L4 (about 4 s per step)
 eval_steps = 500
 
-[mixture]                      # 41,237 items
+# 41,237 items; train_sft.py drops the 28 over max_length (1,536 tokens), so 41,209 are trained on.
+[mixture]
 "xlam:tool_call" = 17864
 "xlam:abstain" = 2412
 "squad2-train:answerable" = 8572
 "squad2-train:unanswerable" = 6248
 "gsm8k-train:answer" = 6141
 
-[validation_mixture]           # same validation set as SFT-16k, so validation loss is comparable
+[validation_mixture]           # same validation set as SFT (16k), so validation loss is comparable
 "xlam:tool_call" = 80
 "xlam:abstain" = 40
 "squad2-train:answerable" = 60

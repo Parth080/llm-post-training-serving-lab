@@ -1,14 +1,15 @@
-# DPO v2. v1 (configs/dpo.toml) over-refused: false refusals on answerable SQuAD went 8.0% -> 46.6%,
+# DPO: the recipe behind the published DPO results (file and run names keep "v2" because runs reference them).
+# It fixes the first recipe, configs/dpo.toml, which over-refused: false refusals on answerable SQuAD went 8.0% -> 46.6%,
 # because abstain was the chosen side in 415 reading pairs vs the rejected side in 261, and DPO
 # pooled that surplus into the one identical abstain string (likelihood displacement).
-# v2: (1) pairs balanced by abstain direction per task, enforced by a hard gate;
+# Fixes: (1) pairs balanced by abstain direction per task, enforced by a hard gate;
 #     (2) an SFT term on the chosen reply ("sft" loss, i.e. RPO) so chosen likelihoods don't sink;
 #     (3) beta 0.1 -> 0.25 to stay closer to the SFT policy, which was well balanced.
 name = "dpo-v2"
 seed = 20261220
 sft_config = "configs/sft.toml"
 
-[prompt_mixture]             # same prompts and samples as v1 (no new GPU sampling)
+[prompt_mixture]             # same prompts and samples as dpo.toml (no new GPU sampling)
 "xlam:tool_call" = 1500
 "xlam:abstain" = 500
 "squad2-train:answerable" = 1000

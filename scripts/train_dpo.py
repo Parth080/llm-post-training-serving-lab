@@ -1,13 +1,24 @@
-"""DPO from the frozen SFT adapter (TRL), with the same checkpoint and resume rules as SFT.
+"""DPO from an SFT LoRA adapter (TRL), with the same checkpoint identity and resume rules as SFT.
 
-    python scripts/train_dpo.py --config configs/dpo.toml --run-name NAME --sft-adapter PATH --pairs PATH/pairs.jsonl
-        --out-dir DIR [--stop-after-steps N] [--no-hub]
+    python scripts/train_dpo.py --config CONFIG --run-name NAME --sft-adapter DIR --pairs FILE --out-dir DIR
+        [--records-dir DIR]      # default artifacts/data/data-v1/records (from scripts/prepare_data.py)
+        [--stop-after-steps N]   # save at step N, then exit (resume test)
+        [--no-hub]               # accepted for symmetry with train_sft.py; this script never uploads
+
+Configs: configs/dpo_v2.toml is the DPO recipe behind the published results (balanced pairs plus an SFT
+term); configs/dpo.toml is the first recipe, kept because its over-refusal is documented;
+configs/dpo_large.toml repeats dpo_v2 on the SFT-large adapter. Pairs come from scripts/sample_policy.py
+and scripts/build_dpo_pairs.py.
 
 Reference model: TRL copies the SFT adapter into a frozen "ref" adapter, so the policy
 starts at SFT and the KL anchor is exactly SFT. Prompts are rendered with prompt/1 as in
 SFT; TRL appends <|im_end|> to each reply, matching the SFT targets token for token.
 Pairs that would not fit `max_length` were already dropped by build_dpo_pairs.py, and
 this script refuses any that still don't (never truncates).
+
+Writes run-<UTC>.json and train_log.jsonl to <out-dir>/<run-name>/, and checkpoints plus the final
+adapter to $LLM_LAB_CKPT_DIR/<run-name>/ (default /tmp/llm-lab/ckpt). Nothing is uploaded: on Modal,
+scripts/modal_app.py publishes the outputs from the laptop afterwards.
 """
 
 from __future__ import annotations
@@ -15,68 +26,69 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import platform
 import shutil
-import subprocess
 import sys
 import time
 import tomllib
-from importlib import metadata
+from collections import Counter
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+# _common (in this folder) also puts src/ on sys.path for the llm_lab imports.
+from _common import (
+    DEFAULT_RECORDS_DIR,
+    KEEP_CHECKPOINTS,
+    NATIVE_BF16_CAPABILITY,
+    ROOT,
+    checkpoint_dir,
+    data_summary,
+    git_sha,
+    identity_config,
+    package_versions,
+    records_file,
+    require_file,
+    truncate_jsonl,
+)
+from llm_lab.publish import assert_no_credentials
+from llm_lab.records import read_records
+from llm_lab.sft_data import render_prompt
+from llm_lab.train_common import COMPLETE, IDENTITY, identity, latest_complete_local, same_run
 
-from llm_lab.publish import assert_no_credentials  # noqa: E402
-from llm_lab.records import read_records  # noqa: E402
-from llm_lab.sft_data import render_prompt  # noqa: E402
-from llm_lab.train_common import COMPLETE, IDENTITY, identity, latest_complete_local, same_run  # noqa: E402
+PACKAGES = ("torch", "transformers", "peft", "trl")
 
 
 def sha256_file(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def git_sha() -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        f = ROOT / "GIT_SHA"
-        return f.read_text().strip() if f.exists() else None
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--run-name", required=True)
-    ap.add_argument("--sft-adapter", required=True)
-    ap.add_argument("--pairs", required=True)
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--records-dir", default=str(ROOT / "artifacts" / "data" / "data-v1" / "records"))
-    ap.add_argument("--stop-after-steps", type=int, default=None)
-    ap.add_argument("--no-hub", action="store_true")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True, help="DPO config, e.g. configs/dpo_v2.toml")
+    ap.add_argument("--run-name", required=True, help="run id: names the output and checkpoint folders")
+    ap.add_argument("--sft-adapter", required=True, help="SFT LoRA adapter directory the policy starts from")
+    ap.add_argument("--pairs", required=True, help="pairs.jsonl written by scripts/build_dpo_pairs.py")
+    ap.add_argument("--out-dir", required=True, help="run records go to <out-dir>/<run-name>/")
+    ap.add_argument("--records-dir", default=str(DEFAULT_RECORDS_DIR), help="records from scripts/prepare_data.py")
+    ap.add_argument("--stop-after-steps", type=int, default=None, help="save at step N, then exit (resume test)")
+    ap.add_argument("--no-hub", action="store_true", help="no effect: DPO checkpoints are always local only")
     args = ap.parse_args()
-    if not args.no_hub:
-        sys.exit("train_dpo publishes from the laptop only: run with --no-hub")
 
     cfg = tomllib.loads(Path(args.config).read_text())
     sft = tomllib.loads((ROOT / cfg["sft_config"]).read_text())
-    summary = json.loads((ROOT / "data" / "manifests" / sft["data_version"] / "summary.json").read_text())
+    summary = data_summary(sft["data_version"])
     adapter = Path(args.sft_adapter)
-    pairs_path = Path(args.pairs)
+    adapter_weights = require_file(adapter / "adapter_model.safetensors", "--sft-adapter must be a LoRA adapter dir")
+    pairs_path = require_file(args.pairs, "build it with scripts/build_dpo_pairs.py")
+    train_path = records_file(args.records_dir, "train")
     # Identity covers the config, the exact pair file and the parent adapter weights.
     ident_cfg = {
-        "dpo": cfg,
+        "dpo": identity_config(cfg),
         "pairs_sha256": sha256_file(pairs_path),
-        "parent_adapter_sha256": sha256_file(adapter / "adapter_model.safetensors"),
+        "parent_adapter_sha256": sha256_file(adapter_weights),
     }
     ident = identity(ident_cfg, summary, git_sha())
     out = Path(args.out_dir) / args.run_name
     out.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = Path(os.environ.get("LLM_LAB_CKPT_DIR", "/tmp/llm-lab/ckpt")) / args.run_name
+    ckpt_dir = checkpoint_dir(args.run_name)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run_path = out / f"run-{stamp}.json"
@@ -90,10 +102,7 @@ def main() -> int:
         "parent_checkpoint": str(adapter),
         "command": sys.argv,
         "reference_method": "TRL 'ref' adapter: frozen copy of the SFT LoRA adapter (policy starts at SFT)",
-        "versions": {
-            "python": platform.python_version(),
-            **{n: metadata.version(n) for n in ("torch", "transformers", "peft", "trl")},
-        },
+        "versions": package_versions(PACKAGES),
     }
 
     def save_run() -> None:
@@ -108,12 +117,12 @@ def main() -> int:
         from trl import DPOConfig, DPOTrainer
 
         set_seed(cfg["seed"])
-        if torch.cuda.get_device_capability(0) < (8, 0):
+        if torch.cuda.get_device_capability(0) < NATIVE_BF16_CAPABILITY:
             raise RuntimeError("DPO config uses bf16; this GPU has no native bf16")
         run["device"] = torch.cuda.get_device_name(0)
         model_cfg = sft["model"]
         tok = AutoTokenizer.from_pretrained(model_cfg["id"], revision=model_cfg["revision"])
-        records = {r.id: r for r in read_records(Path(args.records_dir) / "train.jsonl")}
+        records = {r.id: r for r in read_records(train_path)}
         with open(pairs_path, encoding="utf-8") as f:
             pairs = [json.loads(line) for line in f if line.strip()]
         rows = []
@@ -134,7 +143,7 @@ def main() -> int:
         run["data"] = {
             "pairs": len(rows),
             "pairs_sha256": ident_cfg["pairs_sha256"],
-            "by_category": dict(__import__("collections").Counter(p["rejected_category"] for p in pairs)),
+            "by_category": dict(Counter(p["rejected_category"] for p in pairs)),
         }
 
         base = AutoModelForCausalLM.from_pretrained(
@@ -154,6 +163,8 @@ def main() -> int:
             max_length=cfg["pairs"]["max_length"],
             learning_rate=t["learning_rate"],
             lr_scheduler_type=t["lr_scheduler"],
+            # The pinned transformers (5.25.1) has no `warmup_ratio`; a float in [0, 1) for `warmup_steps` is that ratio
+            # of the total steps (TrainingArguments.get_warmup_steps, inherited by DPOConfig).
             warmup_steps=t["warmup_ratio"],
             num_train_epochs=t["epochs"],
             per_device_train_batch_size=t["per_device_batch_size"],
@@ -161,7 +172,7 @@ def main() -> int:
             logging_steps=t["logging_steps"],
             save_strategy="steps",
             save_steps=t["save_steps"],
-            save_total_limit=2,
+            save_total_limit=KEEP_CHECKPOINTS,
             bf16=True,
             report_to=[],
             seed=cfg["seed"],
@@ -212,7 +223,13 @@ def main() -> int:
             saved = json.loads((resume / IDENTITY).read_text())
             if not same_run(saved, ident):
                 raise RuntimeError(f"refusing to resume {resume.name}: config, pairs or parent adapter differ")
-            run["resumed_from"] = {"checkpoint": resume.name, "step": saved["step"], "saved_git_sha": saved["git_sha"]}
+            run["resumed_from"] = {
+                "checkpoint": resume.name,
+                "step": saved["step"],
+                "saved_git_sha": saved["git_sha"],
+                # Log rows written after this checkpoint are produced again by the resumed run.
+                "dropped_log_rows": truncate_jsonl(log_file, lambda row: row["step"] <= saved["step"]),
+            }
             save_run()
 
         trainer = DPOTrainer(

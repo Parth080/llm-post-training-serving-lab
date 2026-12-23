@@ -1,7 +1,13 @@
-"""Evaluate a checkpoint on the frozen eval set with vLLM (offline, greedy).
+"""Evaluate a checkpoint on the frozen eval set with vLLM (offline, greedy, GPU only).
 
-    python scripts/evaluate.py --stage base --mode zero --out-dir runs/ [--adapter PATH] [--limit N]
+    python scripts/evaluate.py --stage NAME --mode {zero,few} --out-dir DIR
+        [--adapter DIR]                  # LoRA adapter to load on the base model (default: base only)
+        [--per-source N]                 # smoke runs: at most N items from each source
+        [--records-dir DIR]              # default artifacts/data/data-v1/records (scripts/prepare_data.py)
+        [--eval-manifest FILE]           # default data/manifests/data-v1/eval-core-v1.json (make_eval_subset.py)
+        [--gpu-memory-utilization F]     # vLLM's share of GPU memory (default 0.85)
 
+Decoding settings come from configs/eval.toml. The run id is eval-<stage>-<mode>-<UTC>-<git sha>.
 Writes to <out-dir>/<run_id>/:
     predictions.jsonl   one row per item: prompt size, raw output, finish reason, verdict
     metrics.json        slice metrics (metrics/1) with denominators
@@ -15,37 +21,28 @@ import argparse
 import csv
 import hashlib
 import json
-import platform
 import subprocess
 import sys
 import time
 import tomllib
-from importlib import metadata
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+# _common (in this folder) also puts src/ on sys.path for the llm_lab imports.
+from _common import DEFAULT_RECORDS_DIR, MAKE_EVAL_SUBSET, ROOT, git_sha, package_versions, records_file, require_file
+from llm_lab import metrics
+from llm_lab.evaluate import Generation, build_prompts, run_eval, write_jsonl
+from llm_lab.records import read_records
 
-from llm_lab import metrics  # noqa: E402
-from llm_lab.evaluate import Generation, build_prompts, run_eval, write_jsonl  # noqa: E402
-from llm_lab.records import read_records  # noqa: E402
-
+# The same pinned base model as every training config.
 MODEL = "Qwen/Qwen3-1.7B"
 REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+MAX_LORA_RANK = 64  # vLLM reserves LoRA buffers up to this rank; every adapter here is rank 8 or 16
+NVIDIA_SMI_TIMEOUT_S = 20
+PACKAGES = ("vllm", "torch", "transformers", "xgrammar", "flashinfer-python")
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def versions(names: list[str]) -> dict[str, str | None]:
-    out = {}
-    for n in names:
-        try:
-            out[n] = metadata.version(n)
-        except metadata.PackageNotFoundError:
-            out[n] = None
-    return out
 
 
 def gpu_mem_used_mib() -> int | None:
@@ -56,37 +53,33 @@ def gpu_mem_used_mib() -> int | None:
             ["nvidia-smi", "-i", "0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=NVIDIA_SMI_TIMEOUT_S,
         ).stdout
         return int(out.strip().splitlines()[0])
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return None
 
 
-def git_sha() -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return (ROOT / "GIT_SHA").read_text().strip() if (ROOT / "GIT_SHA").exists() else None
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", required=True, help="base | sft | dpo | grpo | smoke-...")
-    ap.add_argument("--mode", choices=["zero", "few"], required=True)
-    ap.add_argument("--records-dir", default=str(ROOT / "artifacts" / "data" / "data-v1" / "records"))
-    ap.add_argument("--eval-manifest", default=str(ROOT / "data" / "manifests" / "data-v1" / "eval-core-v1.json"))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage", required=True, help="label for the run id and records, e.g. base, sft, dpo, grpo")
+    ap.add_argument("--mode", choices=["zero", "few"], required=True, help="zero-shot or few-shot prompts")
+    ap.add_argument("--records-dir", default=str(DEFAULT_RECORDS_DIR), help="records from scripts/prepare_data.py")
+    ap.add_argument(
+        "--eval-manifest",
+        default=str(ROOT / "data" / "manifests" / "data-v1" / "eval-core-v1.json"),
+        help="frozen eval ids and few-shot ids from scripts/make_eval_subset.py",
+    )
     ap.add_argument("--adapter", default=None, help="path to a LoRA adapter directory")
     ap.add_argument("--per-source", type=int, default=None, help="smoke runs: at most N items from each source")
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    ap.add_argument("--out-dir", required=True, help="the run folder is created under this directory")
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.85, help="vLLM's share of GPU memory")
     args = ap.parse_args()
 
     cfg = tomllib.loads((ROOT / "configs" / "eval.toml").read_text())
-    manifest_path = Path(args.eval_manifest)
+    manifest_path = require_file(args.eval_manifest, MAKE_EVAL_SUBSET)
     manifest = json.loads(manifest_path.read_text())
+    record_files = {split: records_file(args.records_dir, split) for split in ("test", "regression", "train")}
     ids = manifest["eval_ids"]
     if args.per_source:
         by_source: dict[str, list[str]] = {}
@@ -123,8 +116,8 @@ def main() -> int:
         wanted = set(ids)
         shot_ids = {i for v in manifest["few_shot"].values() for i in v}
         records, shots = {}, {}
-        for split in ("test", "regression", "train"):
-            for r in read_records(Path(args.records_dir) / f"{split}.jsonl"):
+        for path in record_files.values():
+            for r in read_records(path):
                 if r.id in wanted:
                     records[r.id] = r
                 elif r.id in shot_ids:
@@ -151,7 +144,7 @@ def main() -> int:
         max_prompt = dec["max_model_len"] - dec["max_tokens"]
 
         t_load = time.time()
-        lora_kwargs = {"enable_lora": True, "max_lora_rank": 64} if args.adapter else {}
+        lora_kwargs = {"enable_lora": True, "max_lora_rank": MAX_LORA_RANK} if args.adapter else {}
         llm = LLM(
             model=MODEL,
             revision=REVISION,
@@ -167,7 +160,7 @@ def main() -> int:
         params = SamplingParams(temperature=dec["temperature"], max_tokens=dec["max_tokens"], seed=0)
         lora = LoRARequest("adapter", 1, args.adapter) if args.adapter else None
 
-        timing = {}
+        timing: dict[str, float] = {}
 
         def generate(batch: list[list[int]]) -> list[Generation]:
             t0 = time.time()
@@ -211,16 +204,13 @@ def main() -> int:
         save_run()
         raise
     finally:
-        try:
+        try:  # best effort: the device name must not mask the run's own error
             import torch
 
             run["device"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
-        except Exception:  # noqa: BLE001
-            pass
-        run["versions"] = {
-            "python": platform.python_version(),
-            **versions(["vllm", "torch", "transformers", "xgrammar", "flashinfer-python"]),
-        }
+        except Exception as e:  # noqa: BLE001
+            run["device"] = f"unknown ({type(e).__name__}: {e})"
+        run["versions"] = package_versions(PACKAGES)
         run["finished_utc"] = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         save_run()
     print(json.dumps({"run_id": run_id, "status": run["status"], "headline": run.get("headline")}, indent=2))

@@ -1,6 +1,5 @@
-# Rank ablation of sft.toml. Alpha changes with rank to keep alpha/r constant at 2.
-# Full SFT run (Modal L4, 24 GB, Ada sm89): bf16 LoRA on the unquantised base.
-# Mixture rebalanced after the L4 smoke run over-refused (30% abstain examples -> ~21% here).
+# LoRA rank ablation of SFT (16k), configs/sft.toml: r=8 instead of 16, alpha 16 instead of 32 so alpha/r stays 2.
+# Everything else (data, seed, schedule, hardware) is identical to sft.toml.
 name = "sft-rank8"
 data_version = "data-v1"
 seed = 20261219
@@ -26,10 +25,10 @@ lr_scheduler = "cosine"
 warmup_ratio = 0.03
 epochs = 1
 logging_steps = 10
-save_steps = 100               # ~11 min on an L4; checkpoints go to the Modal volume
+save_steps = 100               # ~7 min on an L4 (about 4 s per step); checkpoints go to the Modal volume
 eval_steps = 200
 
-# 16,000 training items, hash-ordered sample from the train split.
+# Same 16,000 items as sft.toml (15,990 trained on after dropping 10 over max_length).
 [mixture]
 "xlam:tool_call" = 6000
 "xlam:abstain" = 1500

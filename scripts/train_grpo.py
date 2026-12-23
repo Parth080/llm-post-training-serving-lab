@@ -1,11 +1,23 @@
-"""GRPO from the frozen SFT adapter (TRL), rewarded by rewards/1, with SFT-style checkpoints and resume.
+"""GRPO from an SFT LoRA adapter (TRL), rewarded by rewards/1, with SFT-style checkpoint identity and resume.
 
-    python scripts/train_grpo.py --config configs/grpo.toml --run-name NAME --sft-adapter PATH --out-dir DIR
-        [--stop-after-steps N] [--no-hub]
+    python scripts/train_grpo.py --config CONFIG --run-name NAME --sft-adapter DIR --out-dir DIR
+        [--records-dir DIR]      # default artifacts/data/data-v1/records (from scripts/prepare_data.py)
+        [--stop-after-steps N]   # save at step N, then exit (resume test)
+        [--max-steps N]          # override train.max_steps (smoke runs)
+        [--no-hub]               # accepted for symmetry with train_sft.py; this script never uploads
+
+Prompts: train-split items the `sft_config` run never trained on, either the ids in `prompt_ids_file`
+(picked by scripts/select_grpo_prompts.py) or a `prompt_mixture` sample. They are also checked against
+the training set of the adapter's own SFT run (`parent_sft_config`, default `sft_config`); any overlap
+stops the run. Prompts longer than `max_prompt_tokens` are dropped (counted), never cut.
 
 KL reference: TRL copies the SFT adapter into a frozen "ref" adapter, so the KL term
 anchors to SFT. Every rollout's reward breakdown (format, correct, false_refusal,
 hallucination, outcome) goes to rollouts.jsonl, and their means are logged per step.
+
+Writes run-<UTC>.json, train_log.jsonl and rollouts.jsonl to <out-dir>/<run-name>/, and checkpoints plus
+the final adapter to $LLM_LAB_CKPT_DIR/<run-name>/ (default /tmp/llm-lab/ckpt). Nothing is uploaded: on
+Modal, scripts/modal_app.py publishes the outputs from the laptop afterwards.
 """
 
 from __future__ import annotations
@@ -14,63 +26,64 @@ import argparse
 import hashlib
 import json
 import math
-import os
-import platform
 import shutil
-import subprocess
 import sys
 import time
 import tomllib
-from importlib import metadata
 from pathlib import Path
+from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from llm_lab.publish import assert_no_credentials  # noqa: E402
-from llm_lab.records import read_records  # noqa: E402
-from llm_lab.rewards import REWARDS_VERSION, W_CORRECT, W_FALSE_REFUSAL, W_FORMAT, W_HALLUCINATION, score  # noqa: E402
-from llm_lab.sft_data import render_prompt  # noqa: E402
-from llm_lab.train_common import (  # noqa: E402
-    COMPLETE,
-    IDENTITY,
-    identity,
-    latest_complete_local,
-    same_run,
-    sample_mixture,
+# _common (in this folder) also puts src/ on sys.path for the llm_lab imports.
+from _common import (
+    DEFAULT_RECORDS_DIR,
+    KEEP_CHECKPOINTS,
+    NATIVE_BF16_CAPABILITY,
+    ROOT,
+    assert_not_trained_on,
+    checkpoint_dir,
+    data_summary,
+    git_sha,
+    identity_config,
+    package_versions,
+    parent_sft_config,
+    read_id_list,
+    records_file,
+    require_file,
+    sft_training_records,
+    truncate_jsonl,
 )
+from llm_lab.publish import assert_no_credentials
+from llm_lab.records import read_records
+from llm_lab.rewards import REWARDS_VERSION, W_CORRECT, W_FALSE_REFUSAL, W_FORMAT, W_HALLUCINATION, score
+from llm_lab.sft_data import render_prompt
+from llm_lab.train_common import COMPLETE, IDENTITY, identity, latest_complete_local, same_run, sample_mixture
 
-
-def git_sha() -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        f = ROOT / "GIT_SHA"
-        return f.read_text().strip() if f.exists() else None
+PACKAGES = ("torch", "transformers", "peft", "trl")
+COMPLETION_LOG_CHARS = 600  # completion text kept per rollout in rollouts.jsonl
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--run-name", required=True)
-    ap.add_argument("--sft-adapter", required=True)
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--records-dir", default=str(ROOT / "artifacts" / "data" / "data-v1" / "records"))
-    ap.add_argument("--stop-after-steps", type=int, default=None)
-    ap.add_argument("--max-steps", type=int, default=None, help="override for smoke runs")
-    ap.add_argument("--no-hub", action="store_true")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True, help="GRPO config, e.g. configs/grpo_large_false_refusal.toml")
+    ap.add_argument("--run-name", required=True, help="run id: names the output and checkpoint folders")
+    ap.add_argument("--sft-adapter", required=True, help="SFT LoRA adapter directory the policy starts from")
+    ap.add_argument("--out-dir", required=True, help="run records go to <out-dir>/<run-name>/")
+    ap.add_argument("--records-dir", default=str(DEFAULT_RECORDS_DIR), help="records from scripts/prepare_data.py")
+    ap.add_argument("--stop-after-steps", type=int, default=None, help="save at step N, then exit (resume test)")
+    ap.add_argument("--max-steps", type=int, default=None, help="override train.max_steps (smoke runs)")
+    ap.add_argument("--no-hub", action="store_true", help="no effect: GRPO checkpoints are always local only")
     args = ap.parse_args()
-    if not args.no_hub:
-        sys.exit("train_grpo publishes from the laptop only: run with --no-hub")
 
     cfg = tomllib.loads(Path(args.config).read_text())
     if args.max_steps:
         cfg["train"]["max_steps"] = args.max_steps
     sft = tomllib.loads((ROOT / cfg["sft_config"]).read_text())
-    summary = json.loads((ROOT / "data" / "manifests" / sft["data_version"] / "summary.json").read_text())
+    parent_config = parent_sft_config(cfg)
+    parent = tomllib.loads((ROOT / parent_config).read_text())
+    summary = data_summary(sft["data_version"])
+    train_path = records_file(args.records_dir, "train")
     adapter = Path(args.sft_adapter)
+    adapter_weights = require_file(adapter / "adapter_model.safetensors", "--sft-adapter must be a LoRA adapter dir")
     w_false_refusal = float(cfg.get("reward", {}).get("w_false_refusal", W_FALSE_REFUSAL))
     if not math.isfinite(w_false_refusal) or w_false_refusal < 0:
         ap.error("reward.w_false_refusal must be finite and nonnegative")
@@ -82,16 +95,17 @@ def main() -> int:
         "w_hallucination": W_HALLUCINATION,
     }
     ids_file = ROOT / cfg["prompt_ids_file"] if cfg.get("prompt_ids_file") else None
+    wanted = read_id_list(ids_file) if ids_file else None
     ident_cfg = {
         "prompt_ids_sha256": hashlib.sha256(ids_file.read_bytes()).hexdigest() if ids_file else None,
-        "grpo": cfg,
+        "grpo": identity_config(cfg),
         "rewards": reward_cfg,
-        "parent_adapter_sha256": hashlib.sha256((adapter / "adapter_model.safetensors").read_bytes()).hexdigest(),
+        "parent_adapter_sha256": hashlib.sha256(adapter_weights.read_bytes()).hexdigest(),
     }
     ident = identity(ident_cfg, summary, git_sha())
     out = Path(args.out_dir) / args.run_name
     out.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = Path(os.environ.get("LLM_LAB_CKPT_DIR", "/tmp/llm-lab/ckpt")) / args.run_name
+    ckpt_dir = checkpoint_dir(args.run_name)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run_path = out / f"run-{stamp}.json"
@@ -108,10 +122,7 @@ def main() -> int:
         "command": sys.argv,
         "kl": {"beta": t["beta"], "reference": "frozen copy of the SFT LoRA adapter"},
         "group_size": t["num_generations"],
-        "versions": {
-            "python": platform.python_version(),
-            **{n: metadata.version(n) for n in ("torch", "transformers", "peft", "trl")},
-        },
+        "versions": package_versions(PACKAGES),
     }
 
     def save_run() -> None:
@@ -126,18 +137,17 @@ def main() -> int:
         from trl import GRPOConfig, GRPOTrainer
 
         set_seed(cfg["seed"])
-        if torch.cuda.get_device_capability(0) < (8, 0):
+        if torch.cuda.get_device_capability(0) < NATIVE_BF16_CAPABILITY:
             raise RuntimeError("GRPO config uses bf16; this GPU has no native bf16")
         run["device"] = torch.cuda.get_device_name(0)
         model_cfg = sft["model"]
         tok = AutoTokenizer.from_pretrained(model_cfg["id"], revision=model_cfg["revision"])
-        train_recs = list(read_records(Path(args.records_dir) / "train.jsonl"))
-        seen = {r.id for r in sample_mixture(train_recs, sft["mixture"], sft["seed"], "train")[0]}
+        train_recs = list(read_records(train_path))
+        # Prompts come from train items the `sft_config` run never trained on.
+        seen = {r.id for r in sft_training_records(sft, train_recs)[0]}
         fresh = [r for r in train_recs if r.id not in seen]
-        if cfg.get("prompt_ids_file"):
+        if wanted is not None:
             # Prompts chosen where the SFT policy is unsure (mixed outcomes), from a pinned id list.
-            lines = (ROOT / cfg["prompt_ids_file"]).read_text().splitlines()
-            wanted = {x.strip() for x in lines if x.strip() and not x.startswith("#")}
             chosen = [r for r in fresh if r.id in wanted]
             if len(chosen) != len(wanted):
                 raise RuntimeError(f"{len(wanted) - len(chosen)} listed prompts are not fresh train items")
@@ -152,10 +162,29 @@ def main() -> int:
                 too_long += 1
                 continue
             rows.append({"prompt": prompt, "record_id": r.id})
-        run["data"] = {"prompt_mixture": counts, "prompts": len(rows), "dropped_too_long": too_long}
+        # The adapter may come from another SFT run (e.g. SFT-large trains on far more items): none of the
+        # prompts that reach training may be one of its training items.
+        parent_seen = seen
+        if parent_config != cfg["sft_config"]:
+            parent_seen = {r.id for r in sft_training_records(parent, train_recs)[0]}
+        assert_not_trained_on((row["record_id"] for row in rows), parent_seen, parent_config)
+        run["data"] = {
+            "prompt_mixture": counts,
+            "prompts": len(rows),
+            "dropped_too_long": too_long,
+            "checked_disjoint_from": parent_config,
+        }
         rollout_file = out / "rollouts.jsonl"
 
-        def reward_fn(prompts, completions, record_id, log_metric=None, trainer_state=None, **_):
+        def reward_fn(
+            prompts: list[Any],
+            completions: list[str],
+            record_id: list[str],
+            log_metric: Any = None,
+            trainer_state: Any = None,
+            **_: Any,
+        ) -> list[float]:
+            # `step` is the global step before this optimizer step, so rollouts of step k+1 carry step k.
             totals, parts = [], {"format": 0, "correct": 0, "false_refusal": 0, "hallucination": 0}
             step = trainer_state.global_step if trainer_state is not None else None
             with open(rollout_file, "a", encoding="utf-8") as f:
@@ -166,7 +195,7 @@ def main() -> int:
                         parts[k] += getattr(b, k)
                     f.write(
                         json.dumps(
-                            {"step": step, "record_id": rid, **b.to_dict(), "completion": comp[:600]},
+                            {"step": step, "record_id": rid, **b.to_dict(), "completion": comp[:COMPLETION_LOG_CHARS]},
                             ensure_ascii=False,
                         )
                         + "\n"
@@ -191,6 +220,8 @@ def main() -> int:
             beta=t["beta"],
             learning_rate=t["learning_rate"],
             lr_scheduler_type=t["lr_scheduler"],
+            # The pinned transformers (5.25.1) has no `warmup_ratio`; a float in [0, 1) for `warmup_steps` is that ratio
+            # of the total steps (TrainingArguments.get_warmup_steps, inherited by GRPOConfig).
             warmup_steps=t["warmup_ratio"],
             max_steps=t["max_steps"],
             per_device_train_batch_size=t["per_device_batch_size"],
@@ -198,7 +229,7 @@ def main() -> int:
             logging_steps=t["logging_steps"],
             save_strategy="steps",
             save_steps=t["save_steps"],
-            save_total_limit=2,
+            save_total_limit=KEEP_CHECKPOINTS,
             bf16=True,
             report_to=[],
             seed=cfg["seed"],
@@ -250,7 +281,18 @@ def main() -> int:
             saved = json.loads((resume / IDENTITY).read_text())
             if not same_run(saved, ident):
                 raise RuntimeError(f"refusing to resume {resume.name}: config, rewards or parent adapter differ")
-            run["resumed_from"] = {"checkpoint": resume.name, "step": saved["step"], "saved_git_sha": saved["git_sha"]}
+            step = saved["step"]
+            # Rows logged after this checkpoint are produced again by the resumed run; drop them so each
+            # step appears once. Rollouts generated for step k+1 carry step k (see reward_fn).
+            run["resumed_from"] = {
+                "checkpoint": resume.name,
+                "step": step,
+                "saved_git_sha": saved["git_sha"],
+                "dropped_log_rows": truncate_jsonl(log_file, lambda row: row["step"] <= step),
+                "dropped_rollout_rows": truncate_jsonl(
+                    rollout_file, lambda row: row["step"] is None or row["step"] < step
+                ),
+            }
             save_run()
 
         trainer = GRPOTrainer(

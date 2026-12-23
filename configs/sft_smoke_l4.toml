@@ -1,5 +1,5 @@
-# SFT smoke run on Modal (L4, 24 GB, Ada sm89): same ~100-example mixture as the T4 smoke, but the
-# hardware allows bf16 LoRA on the unquantised base, so no 4-bit. Kept separate from the full config.
+# SFT smoke run on Modal (L4, 24 GB): the same 100-example mixture as the T4 smoke, but an L4 has native
+# bf16, so this is bf16 LoRA on the unquantised base (no 4-bit), like the full runs.
 name = "sft-smoke-l4"
 data_version = "data-v1"
 seed = 20261219

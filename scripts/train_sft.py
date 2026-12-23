@@ -1,13 +1,20 @@
-"""SFT with QLoRA on a T4, with checkpoints that survive the session ending.
+"""Supervised fine-tuning of Qwen3-1.7B with LoRA, with checkpoints that survive the session ending.
 
-    python scripts/train_sft.py --config configs/sft_smoke.toml --run-name NAME --out-dir runs/
-        [--stop-after-steps N]   # simulate an interruption: save, publish, exit
+The config decides precision: the main runs (configs/sft.toml, sft_large.toml, sft_rank8.toml) train a
+bf16 LoRA on the unquantised base on an L4; configs/sft_smoke.toml trains a 4-bit NF4 QLoRA in fp16,
+because a T4 has no native bf16. The loss covers only the reply tokens; over-long examples are
+dropped (counted in the run record), never truncated.
+
+    python scripts/train_sft.py --config CONFIG --run-name NAME --out-dir DIR
+        [--records-dir DIR]      # default artifacts/data/data-v1/records (from scripts/prepare_data.py)
+        [--stop-after-steps N]   # simulate an interruption: save (and publish), then exit
         [--fresh-local]          # delete local checkpoints first, forcing a resume from the HF repo
-        [--no-hub]               # local only (no uploads)
+        [--no-hub]               # local checkpoints only: no uploads, LLM_LAB_HF_REPO not needed
 
-Writes <out-dir>/<run-name>/: run-*.json, batch_inspection.txt, train_log.jsonl. The final adapter
-goes to $LLM_LAB_CKPT_DIR/<run-name>/final-adapter (default /tmp/llm-lab/ckpt).
-Publishes checkpoints to HF checkpoints/<run-name>/ and the final adapter to adapters/<run-name>/.
+Writes <out-dir>/<run-name>/: run-<UTC>.json (one per invocation), batch_inspection.txt, train_log.jsonl.
+Checkpoints and the final adapter go to $LLM_LAB_CKPT_DIR/<run-name>/ (default /tmp/llm-lab/ckpt).
+Unless --no-hub, checkpoints are published to checkpoints/<run-name>/ and the final adapter to
+adapters/<run-name>/ in the HF model repo named by LLM_LAB_HF_REPO, and an interrupted run resumes from there.
 """
 
 from __future__ import annotations
@@ -15,23 +22,33 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import platform
 import shutil
-import subprocess
 import sys
 import time
 import tomllib
-from importlib import metadata
 from pathlib import Path
+from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from llm_lab import sft_data  # noqa: E402
-from llm_lab.publish import assert_no_credentials  # noqa: E402
-from llm_lab.records import read_records  # noqa: E402
-from llm_lab.train_common import (  # noqa: E402
+# _common (in this folder) also puts src/ on sys.path for the llm_lab imports.
+from _common import (
+    DEFAULT_RECORDS_DIR,
+    KEEP_CHECKPOINTS,
+    NATIVE_BF16_CAPABILITY,
+    ROOT,
+    checkpoint_dir,
+    data_summary,
+    git_sha,
+    package_versions,
+    read_id_list,
+    records_file,
+    sft_training_records,
+    truncate_jsonl,
+)
+from llm_lab import sft_data
+from llm_lab.publish import assert_no_credentials
+from llm_lab.records import read_records
+from llm_lab.settings import optional as optional_setting
+from llm_lab.train_common import (
     COMPLETE,
     IDENTITY,
     identity,
@@ -41,45 +58,27 @@ from llm_lab.train_common import (  # noqa: E402
     sample_mixture,
 )
 
-HF_REPO = ""  # set from LLM_LAB_HF_REPO only when publishing to the hub
+PACKAGES = ("torch", "transformers", "peft", "bitsandbytes", "accelerate", "trl")
+N_INSPECTED = 3  # examples written to batch_inspection.txt
+PROMPT_TAIL_CHARS = 400  # how much of each masked prompt to show there
 
 
-def versions() -> dict:
-    out = {"python": platform.python_version()}
-    for n in ("torch", "transformers", "peft", "bitsandbytes", "accelerate", "trl"):
-        try:
-            out[n] = metadata.version(n)
-        except metadata.PackageNotFoundError:
-            out[n] = None
-    return out
-
-
-def git_sha() -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        f = ROOT / "GIT_SHA"
-        return f.read_text().strip() if f.exists() else None
-
-
-def prune_hub_checkpoints(api, run_name: str, keep: int) -> list[str]:
+def prune_hub_checkpoints(api: Any, repo: str, run_name: str, keep: int) -> list[str]:
     """Delete all but the newest `keep` complete checkpoints of this run on HF (only under its own folder)."""
     prefix = f"checkpoints/{run_name}/"
-    files = [f for f in api.list_repo_files(HF_REPO) if f.startswith(prefix)]
+    files = [f for f in api.list_repo_files(repo) if f.startswith(prefix)]
     complete = sorted({int(f.split("/")[2].split("-")[1]) for f in files if f.endswith(f"/{COMPLETE}")})
     doomed = [f"{prefix}checkpoint-{s}" for s in complete[:-keep]] if len(complete) > keep else []
     for folder in doomed:
-        api.delete_folder(path_in_repo=folder, repo_id=HF_REPO, commit_message=f"{run_name}: prune {folder}")
+        api.delete_folder(path_in_repo=folder, repo_id=repo, commit_message=f"{run_name}: prune {folder}")
     return doomed
 
 
-def inspect_batch(tok, examples: list[sft_data.TokenizedExample], path: Path) -> dict:
+def inspect_batch(tok: Any, examples: list[sft_data.TokenizedExample], path: Path) -> dict[str, bool]:
     """Human-readable view of a few prepared examples: masked prompt vs supervised reply."""
     lines, checks = [], {"labels_only_on_reply": True, "ends_with_im_end": True}
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
-    for ex in examples[:3]:
+    for ex in examples[:N_INSPECTED]:
         first = next(i for i, t in enumerate(ex.labels) if t != sft_data.IGNORE)
         labeled = [t for t in ex.labels if t != sft_data.IGNORE]
         checks["labels_only_on_reply"] &= all(t != sft_data.IGNORE for t in ex.labels[first:])
@@ -87,7 +86,7 @@ def inspect_batch(tok, examples: list[sft_data.TokenizedExample], path: Path) ->
         lines += [
             f"=== {ex.id}  ({ex.n_prompt} prompt tokens masked, {ex.n_completion} supervised)",
             "--- PROMPT (masked) tail:",
-            tok.decode(ex.input_ids[:first])[-400:],
+            tok.decode(ex.input_ids[:first])[-PROMPT_TAIL_CHARS:],
             "--- SUPERVISED:",
             tok.decode(labeled),
             "",
@@ -97,29 +96,47 @@ def inspect_batch(tok, examples: list[sft_data.TokenizedExample], path: Path) ->
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--run-name", required=True)
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--records-dir", default=str(ROOT / "artifacts" / "data" / "data-v1" / "records"))
-    ap.add_argument("--stop-after-steps", type=int, default=None)
-    ap.add_argument("--fresh-local", action="store_true")
-    ap.add_argument("--no-hub", action="store_true")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True, help="SFT config, e.g. configs/sft.toml")
+    ap.add_argument("--run-name", required=True, help="run id: names the output, checkpoint and HF folders")
+    ap.add_argument("--out-dir", required=True, help="run records go to <out-dir>/<run-name>/")
+    ap.add_argument("--records-dir", default=str(DEFAULT_RECORDS_DIR), help="records from scripts/prepare_data.py")
+    ap.add_argument(
+        "--stop-after-steps", type=int, default=None, help="save (and publish) at step N, then exit (resume test)"
+    )
+    ap.add_argument(
+        "--fresh-local", action="store_true", help="delete local checkpoints first, forcing a resume from the HF repo"
+    )
+    ap.add_argument("--no-hub", action="store_true", help="keep checkpoints local: no uploads, no LLM_LAB_HF_REPO")
     args = ap.parse_args()
 
+    # Settle where checkpoints go before writing anything, so a missing setting fails fast.
+    api, hf_repo = None, None
+    if not args.no_hub:
+        hf_repo = optional_setting("LLM_LAB_HF_REPO")
+        if not hf_repo:
+            raise SystemExit(
+                "LLM_LAB_HF_REPO is not set: it names the HF model repo that checkpoints and the adapter are "
+                "published to. Set it in .env (see .env.example), or pass --no-hub to keep checkpoints local."
+            )
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+
     cfg = tomllib.loads(Path(args.config).read_text())
-    summary = json.loads((ROOT / "data" / "manifests" / cfg["data_version"] / "summary.json").read_text())
-    # Optional: train ids reserved for later stages (e.g. DPO/GRPO prompts) are never used here.
-    exclude: set[str] = set()
+    summary = data_summary(cfg["data_version"])
+    # Optional: train ids reserved for later stages (the DPO/GRPO prompts) are never trained on here.
+    # The id list's digest joins the identity, so a changed list never resumes an old checkpoint.
     ident_cfg = cfg
     if cfg.get("exclude_ids_file"):
         ex_path = ROOT / cfg["exclude_ids_file"]
-        exclude = {x.strip() for x in ex_path.read_text().splitlines() if x.strip() and not x.startswith("#")}
+        read_id_list(ex_path)  # fails with a clear message if the file is missing
         ident_cfg = {**cfg, "exclude_ids_sha256": hashlib.sha256(ex_path.read_bytes()).hexdigest()}
     ident = identity(ident_cfg, summary, git_sha())
+    train_path, val_path = records_file(args.records_dir, "train"), records_file(args.records_dir, "validation")
     out = Path(args.out_dir) / args.run_name
     out.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = Path(os.environ.get("LLM_LAB_CKPT_DIR", "/tmp/llm-lab/ckpt")) / args.run_name
+    ckpt_dir = checkpoint_dir(args.run_name)
     if args.fresh_local and ckpt_dir.exists():
         shutil.rmtree(ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -136,24 +153,13 @@ def main() -> int:
         "command": sys.argv,
         "parent_checkpoint": None,
         "model": cfg["model"],
-        "versions": versions(),
+        "versions": package_versions(PACKAGES),
     }
 
     def save_run() -> None:
         run_path.write_text(json.dumps(run, indent=2, default=str) + "\n")
 
     save_run()
-    api = None
-    if not args.no_hub:
-        global HF_REPO
-        from huggingface_hub import HfApi
-
-        from llm_lab.settings import get as setting
-
-        HF_REPO = setting("LLM_LAB_HF_REPO")
-
-        api = HfApi()
-
     try:
         import torch
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -171,7 +177,7 @@ def main() -> int:
         run["device"] = torch.cuda.get_device_name(0)
         dtype_name = cfg["model"].get("dtype", "float16")
         dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[dtype_name]
-        bf16_native = torch.cuda.get_device_capability(0) >= (8, 0)
+        bf16_native = torch.cuda.get_device_capability(0) >= NATIVE_BF16_CAPABILITY
         if dtype is torch.bfloat16 and not bf16_native:
             # torch.cuda.is_bf16_supported() is True on a T4 via emulation; refuse instead of silently crawling.
             raise RuntimeError("config asks for bfloat16 but this GPU has no native bf16 (use float16)")
@@ -182,13 +188,8 @@ def main() -> int:
         }
 
         # ---- data
-        records = list(read_records(Path(args.records_dir) / "train.jsonl")) + list(
-            read_records(Path(args.records_dir) / "validation.jsonl")
-        )
-        train_pool = [r for r in records if r.id not in exclude]
-        train_recs, train_counts = sample_mixture(train_pool, cfg["mixture"], cfg["seed"], "train")
-        if exclude and any(r.id in exclude for r in train_recs):
-            raise RuntimeError("an excluded id reached the training mixture")
+        records = list(read_records(train_path)) + list(read_records(val_path))
+        train_recs, train_counts = sft_training_records(cfg, records)
         val_recs, val_counts = sample_mixture(records, cfg["validation_mixture"], cfg["seed"], "validation")
         tok = AutoTokenizer.from_pretrained(cfg["model"]["id"], revision=cfg["model"]["revision"])
         train_ex, train_stats = sft_data.build(tok, train_recs, cfg["max_length"])
@@ -207,17 +208,18 @@ def main() -> int:
         save_run()
 
         class ListDataset(torch.utils.data.Dataset):
-            def __init__(self, items):
+            def __init__(self, items: list[sft_data.TokenizedExample]) -> None:
                 self.items = items
 
-            def __len__(self):
+            def __len__(self) -> int:
                 return len(self.items)
 
-            def __getitem__(self, i):
+            def __getitem__(self, i: int) -> dict[str, Any]:
                 e = self.items[i]
+                # "length" feeds group_by_length sampling (similar lengths per batch, less padding).
                 return {"input_ids": e.input_ids, "labels": e.labels, "length": len(e.input_ids)}
 
-        def collate(batch):
+        def collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
             exs = [sft_data.TokenizedExample("", b["input_ids"], b["labels"]) for b in batch]
             return {k: torch.tensor(v) for k, v in sft_data.collate(exs, tok.pad_token_id).items()}
 
@@ -277,12 +279,14 @@ def main() -> int:
             gradient_accumulation_steps=t["gradient_accumulation_steps"],
             learning_rate=t["learning_rate"],
             lr_scheduler_type=t["lr_scheduler"],
+            # The pinned transformers (5.25.1) has no `warmup_ratio`; a float in [0, 1) for `warmup_steps` is that ratio
+            # of the total steps (TrainingArguments.get_warmup_steps), so the config keeps calling it a ratio.
             warmup_steps=t["warmup_ratio"],
             num_train_epochs=t["epochs"],
             logging_steps=t["logging_steps"],
             save_strategy="steps",
             save_steps=t["save_steps"],
-            save_total_limit=2,
+            save_total_limit=KEEP_CHECKPOINTS,
             eval_strategy="steps",
             eval_steps=t["eval_steps"],
             fp16=dtype is torch.float16,
@@ -333,7 +337,7 @@ def main() -> int:
                     assert_no_credentials(ck)
                     remote = f"checkpoints/{args.run_name}/{ck.name}"
                     api.upload_folder(
-                        repo_id=HF_REPO,
+                        repo_id=hf_repo,
                         folder_path=str(ck),
                         path_in_repo=remote,
                         commit_message=f"{args.run_name}: {ck.name}",
@@ -342,25 +346,26 @@ def main() -> int:
                     api.upload_file(
                         path_or_fileobj=str(ck / COMPLETE),
                         path_in_repo=f"{remote}/{COMPLETE}",
-                        repo_id=HF_REPO,
+                        repo_id=hf_repo,
                         commit_message=f"{args.run_name}: {ck.name} complete",
                     )
                 else:
                     (ck / COMPLETE).write_text("local")
                 run.setdefault("published_checkpoints", []).append(state.global_step)
                 if api:
-                    run.setdefault("pruned_checkpoints", []).extend(prune_hub_checkpoints(api, args.run_name, keep=2))
+                    pruned = prune_hub_checkpoints(api, hf_repo, args.run_name, keep=KEEP_CHECKPOINTS)
+                    run.setdefault("pruned_checkpoints", []).extend(pruned)
                 save_run()
 
         # ---- resume
         resume = latest_complete_local(ckpt_dir)
         if resume is None and api:
-            remote = latest_complete_on_hub(api.list_repo_files(HF_REPO), args.run_name)
+            remote = latest_complete_on_hub(api.list_repo_files(hf_repo), args.run_name)
             if remote:
                 from huggingface_hub import snapshot_download
 
                 snap = Path(
-                    snapshot_download(HF_REPO, allow_patterns=[f"{remote}/*"], cache_dir="/tmp/llm-lab/hf-cache")
+                    snapshot_download(hf_repo, allow_patterns=[f"{remote}/*"], cache_dir="/tmp/llm-lab/hf-cache")
                 )
                 resume = ckpt_dir / Path(remote).name
                 shutil.copytree(snap / remote, resume, dirs_exist_ok=True)
@@ -374,6 +379,8 @@ def main() -> int:
                 "step": saved["step"],
                 "source": run.get("resume_source", "local"),
                 "saved_git_sha": saved["git_sha"],
+                # Log rows written after this checkpoint are produced again by the resumed run.
+                "dropped_log_rows": truncate_jsonl(log_file, lambda row: row["step"] <= saved["step"]),
             }
             save_run()
 
@@ -402,7 +409,7 @@ def main() -> int:
             if api:
                 assert_no_credentials(adapter)
                 api.upload_folder(
-                    repo_id=HF_REPO,
+                    repo_id=hf_repo,
                     folder_path=str(adapter),
                     path_in_repo=f"adapters/{args.run_name}",
                     commit_message=f"{args.run_name}: final adapter",
@@ -410,10 +417,10 @@ def main() -> int:
                 api.upload_file(
                     path_or_fileobj=str(run_path),
                     path_in_repo=f"adapters/{args.run_name}/{COMPLETE}",
-                    repo_id=HF_REPO,
+                    repo_id=hf_repo,
                     commit_message=f"{args.run_name}: adapter complete",
                 )
-            run["adapter"] = {"local": str(adapter), "hub": f"{HF_REPO}/adapters/{args.run_name}" if api else None}
+            run["adapter"] = {"local": str(adapter), "hub": f"{hf_repo}/adapters/{args.run_name}" if api else None}
         run["status"] = "complete" if finished else "interrupted"
     except Exception as e:  # noqa: BLE001
         run.update({"status": "failed", "error": f"{type(e).__name__}: {e}"})
