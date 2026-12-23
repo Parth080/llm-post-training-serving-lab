@@ -148,7 +148,7 @@ def main() -> int:
         global HF_REPO
         from huggingface_hub import HfApi
 
-        from llm_lab.local_settings import get as setting
+        from llm_lab.settings import get as setting
 
         HF_REPO = setting("LLM_LAB_HF_REPO")
 

@@ -1,10 +1,17 @@
 # Secrets
 .env
 .env.*
+!.env.example
 
 # Large or generated files
 artifacts/
-/data/
+# Inputs: split manifests are rebuilt bit-exactly by scripts/prepare_data.py; the small
+# id lists that configs reference are tracked.
+/data/*
+!/data/dpo/
+!/data/grpo/
+!/data/bench/
+/data/**/.DS_Store
 /docs/
 /tests/fixtures/
 __pycache__/

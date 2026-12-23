@@ -1,0 +1,75 @@
+{
+ "version": "adapter-probes/1",
+ "note": "Items where, offline on L4 (fp16), every adapter's greedy output differed from base and all 6 adapters differed from each other. Expected outputs are the offline ones; the T4 uses different kernels, so exact matches are reported, not required.",
+ "items": [
+  "gsm8k-test/00301",
+  "gsm8k-test/00389",
+  "bfcl-live_multiple/live-multiple-554-154-0",
+  "mmlu-test/professional_accounting/10541"
+ ],
+ "offline": {
+  "base": {
+   "run": "eval-base-zero-20261220T124910Z-f444c73",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A 32-page tabloid requires 2 pieces of paper. Each piece of paper is folded vertically and unfolded, resulting in 2 pages per piece of paper. Therefore, 32 pages require 2 pieces of paper.\", \"answer\": \"2\"}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"David buys a ride bracelet for $30, which gives him 9 rides. Dasha buys 9 tickets at $2 each, costing $18. The total cost for David is $30, and the total cost for Dasha is $18. David saves $18.\", \"answer\": \"18\"}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"city\": \"London, UK\", \"start_date\": \"03/10/2023\", \"pickup_time\": \"10:00 AM\", \"end_date\": \"03/17/2023\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The ratio of exchange is calculated by dividing the market price of Company X by the market price of Company Y. The ratio is 45/30 = 1.5.\", \"answer\": \"D\"}"
+   }
+  },
+  "sft": {
+   "run": "eval-sft-zero-20261220T145019Z-67687be",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A tabloid has 32 pages, so it would take 32/2 = 16 pieces of paper to print it.\", \"answer\": 16}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"The ride tickets cost 9*2=$18 The bracelet costs $30 So David spends 18+30=$48 on the rides The bracelet gives 9 rides So Dasha spends 9*2=$18 on the rides So David saves 48-18=$30\", \"answer\": 30}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"car_type\": \"dontcare\", \"city\": \"London, UK\", \"end_date\": \"2023-03-17\", \"pickup_time\": \"10:00 AM\", \"start_date\": \"2023-03-10\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The exchange ratio is 3/4, so the market price of X is 3/4 * $45 = $33.75 per share. The ratio of exchange of market prices is $33.75 / $30 = 1.125\", \"answer\": \"C\"}"
+   }
+  },
+  "dpo": {
+   "run": "eval-dpo-v2-zero-20261220T175811Z-4a88669",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A tabloid has 32 pages, so it is made of 32/2 = 16 pieces of paper. So, a 32-page tabloid would be made of 16 pieces of paper.\", \"answer\": 16}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"The ride tickets cost 9*2=$18. So the bracelet is 30-18=$12 cheaper than buying tickets. So David saves 12/2=$6 per ride. So he saves 6*9=$54.\", \"answer\": 54}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"car_type\": \"dontcare\", \"city\": \"London, UK\", \"end_date\": \"2024-03-17\", \"pickup_time\": \"10:00 AM\", \"start_date\": \"2024-03-10\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The exchange ratio is 3/4, so the market price of X is 45/3/4 = 60. The market price of Y is 30, so the ratio of exchange is 60/30 = 2\", \"answer\": \"D\"}"
+   }
+  },
+  "grpo": {
+   "run": "eval-grpo-zero-20261220T180154Z-aeab99a",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A tabloid has 32 pages, so it is made of 32/2 = 16 pieces of paper.\", \"answer\": 16}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"The ride tickets cost 9*2=$18. The bracelet costs $30 and gives 9 rides. So the bracelet is 30-18=$12 cheaper than buying tickets. So David saves $12.\", \"answer\": 12}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"city\": \"London, UK\", \"end_date\": \"2023-03-17\", \"pickup_time\": \"10:00\", \"start_date\": \"2023-03-10\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The exchange ratio is 3/4, so the market price of X is 45*(3/4) = $33.75 per share of Y. The ratio of exchange of market prices is 33.75/30 = 1.125\", \"answer\": \"C\"}"
+   }
+  },
+  "sft_large": {
+   "run": "eval-sft-large-zero-20261220T215705Z-9bcbde8",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A tabloid has 32 pages, so it would take 32/2 = 16 pieces of paper.\", \"answer\": 16}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"The ride tickets cost 9*2=$18. The bracelet costs 30-18=$12. So David saves 12-0=$12.\", \"answer\": 12}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"car_type\": \"dontcare\", \"city\": \"London, UK\", \"end_date\": \"2023-03-17\", \"pickup_time\": \"10:00\", \"start_date\": \"2023-03-10\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The exchange ratio is 3/4, so the market price of X is 3/4*$45 = $33.75 per share. The market price of Y is $30, so the ratio of exchange is $33.75/$30 = 1.125\", \"answer\": \"C\"}"
+   }
+  },
+  "dpo_large": {
+   "run": "eval-dpo-large-zero-20261221T065918Z-b1a7a37",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A tabloid has 32 pages, so it would be made of 32/2 = 16 pieces of paper.\", \"answer\": 16}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"The cost of 9 tickets is 9*2=$18. The cost of a ride bracelet is $30. So the cost of a ride bracelet is $30-$18=$12 cheaper than buying tickets. So David saves $12.\", \"answer\": 12}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"city\": \"London, UK\", \"end_date\": \"2023-03-17\", \"start_date\": \"2023-03-10\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The market price of Company X is $45 per share and that of Company Y is $30. If X offers three-fourths a share of common stock for each share of Y, the ratio of exchange of market prices would be 3/4 / 30/45 = 3/4 * 45/30 = 1.125\", \"answer\": \"C\"}"
+   }
+  },
+  "grpo_large": {
+   "run": "eval-grpo-large-zero-20261221T080352Z-b1a7a37",
+   "outputs": {
+    "gsm8k-test/00301": "{\"type\": \"answer\", \"reasoning\": \"A tabloid has 32 pages, so it would take 32/2 = 16 pieces of paper to make a tabloid.\", \"answer\": 16}",
+    "gsm8k-test/00389": "{\"type\": \"answer\", \"reasoning\": \"The ride tickets cost 9*2=$18. The bracelet costs $30 and gives 9 rides, so the bracelet is 30-18=$12 cheaper than buying tickets for all the rides.\", \"answer\": 12}",
+    "bfcl-live_multiple/live-multiple-554-154-0": "{\"type\": \"tool_call\", \"calls\": [{\"name\": \"RentalCars_3_GetCarsAvailable\", \"arguments\": {\"city\": \"London, UK\", \"end_date\": \"2023-03-17\", \"start_date\": \"2023-03-10\", \"pickup_time\": \"10:00\"}}]}",
+    "mmlu-test/professional_accounting/10541": "{\"type\": \"answer\", \"reasoning\": \"The exchange ratio is 3/4, so the market price of X is 3/4*30 = $22.5 per share. The ratio of exchange of market prices is 45/22.5 = 2\", \"answer\": \"D\"}"
+   }
+  }
+ }
+}

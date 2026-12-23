@@ -4,7 +4,7 @@
     MODAL_PROFILE=<profile> uv run modal run --detach scripts/modal_app.py --job <long job>
 
 Personal settings (profile, spend cap, HF repo) come from the gitignored .env; see
-src/llm_lab/local_settings.py.
+src/llm_lab/settings.py.
 
 Modal is used for GPU work only. Everything else runs on the laptop.
 
@@ -61,7 +61,7 @@ JOB_ESTIMATE_GPU_HOURS = {
 
 def _setting(key: str) -> str:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from llm_lab.local_settings import get
+    from llm_lab.settings import get
 
     return get(key)
 

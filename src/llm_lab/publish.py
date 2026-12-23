@@ -15,7 +15,7 @@ from llm_lab.secrets_scan import SECRET_PATTERNS
 
 def hf_repo() -> str:
     """The HF model repo id, from the gitignored .env or the environment (LLM_LAB_HF_REPO)."""
-    from llm_lab.local_settings import get
+    from llm_lab.settings import get
 
     return get("LLM_LAB_HF_REPO")
 

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from huggingface_hub import snapshot_download
 
-from llm_lab.local_settings import ROOT, get
+from llm_lab.settings import ROOT, get
 
 REVISION = "0ed4dd7be3783b71d115d14bbfb5f633dce30aa2"
 DATA_VERSION = "data-v1"

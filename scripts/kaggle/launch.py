@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
-from llm_lab.local_settings import get as setting  # noqa: E402
+from llm_lab.settings import get as setting  # noqa: E402
 
 VLLM, TRAIN, CODE, OUT = "{python:vllm}", "{python:train}", "{code}", "{out}"
 EVAL = [VLLM, f"{CODE}/scripts/evaluate.py", "--out-dir", f"{OUT}/runs"]

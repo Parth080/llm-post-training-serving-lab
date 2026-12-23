@@ -16,7 +16,10 @@ SECRET_PATTERNS = {
     "github_token": re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})"),
     "private_key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 }
-SECRET_FILENAMES = re.compile(r"(^|/)(\.env(\..*)?|.*\.env|id_rsa.*|.*\.pem|kaggle\.json|credentials\.json)$")
+# `.env.example` is the committed template with placeholders; every other env file is treated as secret.
+SECRET_FILENAMES = re.compile(
+    r"(^|/)(\.env(\.(?!example$).*)?|.*\.env|id_rsa.*|.*\.pem|kaggle\.json|credentials\.json)$"
+)
 
 
 def find_secrets(text: str) -> list[str]:
