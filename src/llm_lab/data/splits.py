@@ -28,10 +28,11 @@ EVAL_SIDE = ("test", "regression")
 
 
 class SplitIntegrityError(RuntimeError):
-    pass
+    """The split pipeline broke one of the guarantees above."""
 
 
 def source_key(record: TaskRecord) -> str:
+    """The source key that prefixes every record id, e.g. "gsm8k-train"."""
     return record.id.split("/", 1)[0]
 
 
@@ -41,14 +42,16 @@ def prompt_text(record: TaskRecord) -> str:
 
 
 def assign_split(record: TaskRecord, *, seed: int, validation_fraction: float) -> str:
+    """The split for one record: fixed by role for eval_only sources, else a seeded hash of its group."""
     src = SOURCE_BY_KEY[source_key(record)]
     if src.role == "eval_only":
         return "regression" if record.task == "regression" else "test"
-    bucket = int(short_hash(str(seed), record.group_id), 16) / 16**12
+    bucket = int(short_hash(str(seed), record.group_id), 16) / 16**12  # 12 hex digits -> uniform in [0, 1)
     return "validation" if bucket < validation_fraction else "train"
 
 
 def assign_splits(records: list[TaskRecord], *, seed: int, validation_fraction: dict[str, float]) -> list[TaskRecord]:
+    """Copies of `records` with `split` set. `validation_fraction` is per source key (default 0)."""
     out = []
     for r in records:
         split = assign_split(r, seed=seed, validation_fraction=validation_fraction.get(source_key(r), 0.0))
@@ -73,6 +76,7 @@ class LeakReport:
 
 
 def check_integrity(records: list[TaskRecord]) -> None:
+    """Raise SplitIntegrityError on duplicate ids, unsplit records, split-spanning groups or eval data in training."""
     ids = Counter(r.id for r in records)
     dupes = [i for i, c in ids.items() if c > 1]
     if dupes:
@@ -116,6 +120,7 @@ def remove_contamination(records: list[TaskRecord], *, ngram_n: int = 13) -> tup
 
 
 def summarize(records: list[TaskRecord]) -> dict:
+    """Record counts per split, and per (split, source, label)."""
     counts: Counter = Counter()
     for r in records:
         label = r.expected.kind if r.answerable is None else ("answerable" if r.answerable else "unanswerable")

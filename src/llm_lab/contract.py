@@ -12,9 +12,10 @@ three shapes:
 `reasoning` gives room for short worked steps (e.g. for maths) while keeping the reply
 a single JSON value; it is bounded and never graded, only the `answer` is.
 
-A correct refusal is an `abstain` object whose reason names why no answer or tool call
-is justified. Empty strings, prose apologies and extra fields are not refusals: they fail
-the schema check. Tool calls may also arrive through the API's native `tool_calls`
+A refusal must be an `abstain` object with one of the two allowed reasons. Empty
+strings, prose apologies and extra fields are not refusals: they fail the schema check.
+The contract only constrains the reason to that set; the verifier does not grade which
+reason was given (see `llm_lab.verify.verifier`). Tool calls may also arrive through the API's native `tool_calls`
 field; the verifier normalises those into the same `tool_call` shape and records the
 channel.
 
@@ -29,6 +30,8 @@ CONTRACT_VERSION = "output-contract/1"
 
 KINDS = ("tool_call", "answer", "abstain")
 ABSTAIN_REASONS = ("insufficient_evidence", "no_suitable_tool")
+# Bounds keep replies short and grading cheap: parallel tool calls are matched by trying
+# every ordering, so MAX_CALLS also caps that search at 8! permutations.
 MAX_CALLS = 8
 MAX_ANSWER_CHARS = 2000
 MAX_REASONING_CHARS = 2000
@@ -93,6 +96,7 @@ def check_shape(value: Any) -> tuple[str | None, list[str]]:
 
 
 def _check_calls(calls: Any) -> list[str]:
+    """Error codes for the `calls` list; per-call codes carry the call's index."""
     if not isinstance(calls, list):
         return ["calls_not_list"]
     if not calls:

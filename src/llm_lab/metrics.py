@@ -32,7 +32,15 @@ def _rate(num: int, den: int) -> dict[str, Any]:
     return {"value": round(num / den, 4) if den else None, "num": num, "den": den}
 
 
+def _f1(precision: float | None, recall: float | None) -> float | None:
+    """Harmonic mean; 0.0 when either side is 0, None when either is undefined (empty denominator)."""
+    if precision and recall:
+        return round(2 * precision * recall / (precision + recall), 4)
+    return 0.0 if precision is not None and recall is not None else None
+
+
 def slice_metrics(rows: list[dict]) -> dict[str, Any]:
+    """Metrics for one slice. `rows` are evaluation rows as produced by `evaluate.run_eval`."""
     n = len(rows)
     out: dict[str, Any] = {
         "n": n,
@@ -54,14 +62,11 @@ def slice_metrics(rows: list[dict]) -> dict[str, Any]:
         tp = sum(r["outcome"] == "correct_abstention" for r in should)
         recall = _rate(tp, len(should))
         precision = _rate(tp, len(abstained))
-        p, rc = precision["value"], recall["value"]
         out["abstention"] = {
             "unanswerable_recall": recall,
             "false_refusal_rate": _rate(sum(r["outcome"] == "false_refusal" for r in shouldnt), len(shouldnt)),
             "abstention_precision": precision,
-            "abstention_f1": round(2 * p * rc / (p + rc), 4)
-            if p and rc
-            else (0.0 if p is not None and rc is not None else None),
+            "abstention_f1": _f1(precision["value"], recall["value"]),
         }
     answerable_qa = [r for r in rows if r["task"] == "grounded_qa" and r["expected_kind"] == "answer"]
     if answerable_qa:
@@ -72,6 +77,7 @@ def slice_metrics(rows: list[dict]) -> dict[str, Any]:
 
 
 def aggregate(rows: list[dict]) -> dict[str, Any]:
+    """Metrics for every slice (per source, per task, and `all`), keyed by slice name."""
     by: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by[f"source:{r['source']}"].append(r)

@@ -1,23 +1,27 @@
 """Bounded, strict JSON parsing for model outputs.
 
 Rules: the output must be exactly one JSON value, with only surrounding whitespace.
-Duplicate keys, NaN/Infinity, oversized input and deep nesting are rejected. Every
-failure gets a stable error code, so parse failures can be counted apart from schema
-and correctness failures.
+Rejected: duplicate keys, non-finite numbers (the NaN/Infinity literals and float
+literals such as 1e999 that overflow to infinity), integers too long for Python to
+convert, oversized input and deep nesting. Every failure gets a stable error code, so
+parse failures can be counted apart from schema and correctness failures.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
-MAX_CHARS = 16_000
-MAX_DEPTH = 32
+MAX_CHARS = 16_000  # bounds parsing work on runaway generations
+MAX_DEPTH = 32  # nesting limit for objects and arrays
 
 
 @dataclass(frozen=True)
 class ParseResult:
+    """Outcome of `parse_strict`: the parsed value, or a stable error code."""
+
     ok: bool
     value: Any = None
     error: str | None = None  # stable code, e.g. "trailing_text"
@@ -45,7 +49,17 @@ def _reject_constant(name: str) -> Any:
     raise _NonFiniteError(name)
 
 
-_DECODER = json.JSONDecoder(object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+def _finite_float(literal: str) -> float:
+    # json turns an out-of-range literal such as 1e999 into inf without complaint.
+    value = float(literal)
+    if not math.isfinite(value):
+        raise _NonFiniteError(literal)
+    return value
+
+
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_no_duplicates, parse_constant=_reject_constant, parse_float=_finite_float
+)
 
 
 def _depth(value: Any) -> int:
@@ -61,6 +75,7 @@ def _depth(value: Any) -> int:
 
 
 def parse_strict(text: str | None, *, max_chars: int = MAX_CHARS, max_depth: int = MAX_DEPTH) -> ParseResult:
+    """Parse `text` as exactly one JSON value under the module's rules. Failures are returned, not raised."""
     if text is None or not text.strip():
         return ParseResult(False, error="empty")
     if len(text) > max_chars:
@@ -75,13 +90,13 @@ def parse_strict(text: str | None, *, max_chars: int = MAX_CHARS, max_depth: int
     except _DuplicateKeyError as e:
         return ParseResult(False, error="duplicate_key", detail=str(e)[:80])
     except _NonFiniteError as e:
-        return ParseResult(False, error="non_finite_number", detail=str(e))
+        return ParseResult(False, error="non_finite_number", detail=str(e)[:80])
     except RecursionError:
         return ParseResult(False, error="too_deep")
     except json.JSONDecodeError as e:
         code = "leading_text" if s[:1] not in '{["-0123456789tfn' else "invalid_json"
         return ParseResult(False, error=code, detail=f"{e.msg} at char {e.pos}")
-    except ValueError as e:  # e.g. integer with more digits than Python allows
+    except ValueError as e:  # integer with more digits than Python's int conversion limit
         return ParseResult(False, error="number_too_large", detail=str(e)[:80])
     if end != len(s):
         return ParseResult(False, error="trailing_text", detail=repr(s[end : end + 40]))

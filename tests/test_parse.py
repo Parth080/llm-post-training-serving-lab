@@ -17,6 +17,8 @@ from llm_lab.verify.parse import MAX_CHARS, MAX_DEPTH, parse_strict
         ('{"outer": {"a": 1, "a": 2}}', "duplicate_key"),
         ('{"a": NaN}', "non_finite_number"),
         ('{"a": -Infinity}', "non_finite_number"),
+        ('{"a": 1e999}', "non_finite_number"),  # float literal that overflows to inf
+        ("[-1.5e400]", "non_finite_number"),
         ("{'a': 1}", "invalid_json"),
         ('{"a": 1,}', "invalid_json"),
         ('{"a": "unterminated', "invalid_json"),
@@ -44,6 +46,11 @@ def test_pathological_nesting_does_not_crash():
 def test_depth_limit_boundary():
     assert parse_strict("[" * MAX_DEPTH + "]" * MAX_DEPTH).ok
     assert parse_strict("[" * (MAX_DEPTH + 1) + "]" * (MAX_DEPTH + 1)).error == "too_deep"
+
+
+def test_large_finite_floats_are_accepted():
+    r = parse_strict('{"a": 1.7e308, "b": -2.5e-300}')
+    assert r.ok and r.value == {"a": 1.7e308, "b": -2.5e-300}
 
 
 def test_huge_integer_is_rejected_not_raised():

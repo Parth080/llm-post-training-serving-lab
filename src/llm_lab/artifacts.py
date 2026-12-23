@@ -14,7 +14,7 @@ from huggingface_hub import snapshot_download
 
 from llm_lab.settings import ROOT, get
 
-REVISION = "0ed4dd7be3783b71d115d14bbfb5f633dce30aa2"
+REVISION = "0ed4dd7be3783b71d115d14bbfb5f633dce30aa2"  # model-repo commit holding the data-v1 inputs
 DATA_VERSION = "data-v1"
 MANIFESTS = f"data/manifests/{DATA_VERSION}"
 RECORDS = f"data/{DATA_VERSION}/records"
@@ -34,6 +34,12 @@ METADATA = (
 def restore_inputs(
     root: Path, repo: str, *, token: str | bool = True, metadata_only: bool = False, cache_dir: Path | None = None
 ) -> None:
+    """Download the pinned inputs into `root` and verify them.
+
+    Unless `metadata_only`, the record files must match the manifest's SHA-256 digests. A local file that already exists
+    must be byte-identical to the pinned one, or this raises instead of overwriting it. New
+    files are written atomically (staged, then renamed).
+    """
     sources = METADATA if metadata_only else (*METADATA, *(f"{RECORDS}/{split}.jsonl" for split in SPLITS))
     cache = cache_dir if cache_dir is not None else root / "artifacts" / "hf-cache"
     snapshot = Path(snapshot_download(repo, revision=REVISION, token=token, cache_dir=cache, allow_patterns=sources))

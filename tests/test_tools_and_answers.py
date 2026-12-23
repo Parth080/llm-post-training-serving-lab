@@ -106,6 +106,13 @@ def test_text_match_and_f1():
     assert answers.text_f1("Paris", ["Eiffel Tower"]) == 0.0
 
 
+def test_text_match_keeps_squad_quirk_for_numbers():
+    # Official SQuAD normalisation deletes the decimal point; numeric records use numeric_match instead.
+    assert not answers.text_exact_match("3.0", ["3"])
+    assert answers.text_exact_match("3.5", ["35"])
+    assert answers.numeric_match("3.0", ["3"]) and not answers.numeric_match("3.5", ["35"])
+
+
 @pytest.mark.parametrize(("pred", "ok"), [("B", True), ("(b)", True), ("B.", True), ("B) 7", False), ("7", False)])
 def test_choice_match(pred, ok):
     assert answers.choice_match(pred, ["B"]) is ok

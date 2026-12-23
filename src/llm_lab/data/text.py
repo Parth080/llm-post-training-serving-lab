@@ -28,4 +28,5 @@ def ngram_hashes(text: str, n: int) -> set[bytes]:
 
 
 def short_hash(*parts: str) -> str:
+    """First 12 hex digits of SHA-256 over the parts joined by a unit separator."""
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:12]

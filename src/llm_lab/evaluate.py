@@ -22,6 +22,8 @@ from llm_lab.verify import VERIFIER_VERSION, ModelOutput, verify
 
 @dataclass(frozen=True)
 class Generation:
+    """One completion from the engine. Timings are optional; offline engines may not report them."""
+
     text: str
     finish_reason: str | None
     output_tokens: int
@@ -29,10 +31,12 @@ class Generation:
     ttft_s: float | None = None
 
 
+# Maps a batch of token-id prompts to one Generation each, in the same order.
 GenerateFn = Callable[[list[list[int]]], list[Generation]]
 
 
 def _matches(r: TaskRecord, task: str, f: dict) -> bool:
+    """Whether a train record with a reference fits one few-shot filter (source, kind, optional answerable)."""
     return (
         r.split == "train"
         and r.reference is not None
@@ -70,6 +74,7 @@ def build_prompts(
     records: list[TaskRecord],
     few_shot: dict[str, list[TaskRecord]] | None,
 ) -> list[list[int]]:
+    """Token ids of each record's prompt, with its task's few-shot examples (if any) prepended."""
     prompts = []
     for r in records:
         shots = (few_shot or {}).get(r.task)
@@ -148,6 +153,7 @@ def run_eval(
 
 
 def write_jsonl(path: str, rows: list[dict]) -> None:
+    """Write one JSON object per line (UTF-8, non-ASCII kept as is)."""
     with open(path, "w", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")

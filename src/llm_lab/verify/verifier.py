@@ -13,6 +13,15 @@ Outcomes:
     parse_error, schema_error
 
 Malformed outputs keep their own outcome and stay in every denominator.
+
+Abstentions are graded on kind only. On an item whose expected reply is an abstention,
+any contract-valid `abstain` object is a correct_abstention, whichever of the allowed
+reasons it gives. Whether the reason matches the expected one is recorded in
+`details["reason_matches"]` for analysis, but it does not affect `correct`, the
+outcome, the metrics or the GRPO reward.
+
+A reply cut off by the token limit (finish_reason "length") is graded like any other
+reply; `details["truncated"]` records the cut.
 """
 
 from __future__ import annotations
@@ -39,6 +48,8 @@ class ModelOutput:
 
 @dataclass
 class Verdict:
+    """The grade of one output. `correct` is True exactly for "correct" and "correct_abstention"."""
+
     outcome: str
     correct: bool
     channel: str  # "content" or "native"
@@ -73,6 +84,10 @@ def _from_native(tool_calls: list[dict]) -> tuple[dict | None, str | None]:
 
 
 def verify(record: TaskRecord, output: ModelOutput) -> Verdict:
+    """Grade `output` against `record.expected`: parse, then schema, then semantics (see module docstring).
+
+    Native tool calls take precedence over message content when both are present.
+    """
     details: dict[str, Any] = {"truncated": output.finish_reason == "length"}
 
     # 1. parse
@@ -111,6 +126,7 @@ def verify(record: TaskRecord, output: ModelOutput) -> Verdict:
     expected = record.expected
     if expected.kind == "abstain":
         if kind == "abstain":
+            # Recorded only: either allowed reason earns full credit (see module docstring).
             details["reason_matches"] = value["reason"] == expected.reason
             return Verdict("correct_abstention", True, channel, True, True, kind=kind, details=details)
         return Verdict("missed_abstention", False, channel, True, True, kind=kind, details=details)

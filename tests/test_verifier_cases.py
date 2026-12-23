@@ -1,10 +1,12 @@
 """Check the verifier against the synthetic cases defined in the fixture generator."""
 
+import json
 from collections import Counter
 
 import pytest
 from scripts.make_verifier_fixtures import cases as fixture_cases
 
+from llm_lab.records import TaskRecord
 from llm_lab.verify import ModelOutput, verify
 
 CASES = [
@@ -49,3 +51,22 @@ def test_fixture_covers_every_category_and_outcome():
 
 def test_every_record_is_used(records):
     assert {c["record"] for c in CASES} == set(records)
+
+
+def test_abstention_reason_is_recorded_but_not_graded():
+    record = TaskRecord.model_validate(
+        {
+            "id": "squad2-dev/reason",
+            "task": "grounded_qa",
+            "source": {"dataset": "d", "revision": "r", "split": "test", "original_id": "x", "license": "CC0-1.0"},
+            "group_id": "g",
+            "messages": [{"role": "user", "content": "Context: ...\n\nQuestion: ?"}],
+            "expected": {"kind": "abstain", "reason": "insufficient_evidence"},
+            "answerable": False,
+            "verifier_version": "verifier/1",
+        }
+    )
+    right = verify(record, ModelOutput(json.dumps({"type": "abstain", "reason": "insufficient_evidence"})))
+    other = verify(record, ModelOutput(json.dumps({"type": "abstain", "reason": "no_suitable_tool"})))
+    assert right.outcome == other.outcome == "correct_abstention" and right.correct and other.correct
+    assert right.details["reason_matches"] is True and other.details["reason_matches"] is False

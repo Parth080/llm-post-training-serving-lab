@@ -20,11 +20,13 @@ from llm_lab.prompts import chat_messages, reply_text
 from llm_lab.records import TaskRecord
 from llm_lab.verify import ModelOutput, verify
 
-IGNORE = -100
+IGNORE = -100  # label value the cross-entropy loss skips (PyTorch's ignore_index default)
 
 
 @dataclass
 class TokenizedExample:
+    """One training example: prompt + completion token ids, with labels masked on the prompt."""
+
     id: str
     input_ids: list[int]
     labels: list[int]
@@ -38,8 +40,20 @@ class TokenizedExample:
         return len(self.labels) - self.n_prompt
 
 
+def _index_percentile(xs: list[int], q: float) -> int:
+    """The sorted element at index floor(q * n), clamped to the last one; 0 for no data.
+
+    A summary of token lengths for the run log, not a benchmark statistic. When q * n is a
+    whole number it is one rank above the nearest-rank percentile used in bench.stats, and
+    the same otherwise. It is kept so recorded SFT data summaries stay reproducible.
+    """
+    return sorted(xs)[min(len(xs) - 1, int(q * len(xs)))] if xs else 0
+
+
 @dataclass
 class BuildStats:
+    """Counts and token-length summaries for one `build` call."""
+
     seen: int = 0
     kept: int = 0
     skipped: Counter = field(default_factory=Counter)
@@ -47,9 +61,7 @@ class BuildStats:
     completion_tokens: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        def pct(xs: list[int], q: float) -> int:
-            return sorted(xs)[min(len(xs) - 1, int(q * len(xs)))] if xs else 0
-
+        pct = _index_percentile
         return {
             "seen": self.seen,
             "kept": self.kept,
@@ -68,13 +80,14 @@ class BuildStats:
 
 
 def render_prompt(tokenizer: Any, record: TaskRecord, few_shot: list[TaskRecord] | None = None) -> str:
+    """The prompt text exactly as served: chat template, generation prompt, thinking disabled."""
     return tokenizer.apply_chat_template(
         chat_messages(record, few_shot), tokenize=False, add_generation_prompt=True, enable_thinking=False
     )
 
 
 def tokenize_record(tokenizer: Any, record: TaskRecord, max_length: int) -> TokenizedExample | str:
-    """A TokenizedExample, or a skip reason."""
+    """A TokenizedExample, or a skip reason (a string counted in BuildStats.skipped)."""
     if record.reference is None:
         return "no_reference"
     if record.split not in ("train", "validation"):
@@ -83,6 +96,8 @@ def tokenize_record(tokenizer: Any, record: TaskRecord, max_length: int) -> Toke
     if not verify(record, ModelOutput(target)).correct:
         return "reference_fails_verifier"
     prompt_ids = tokenizer(render_prompt(tokenizer, record), add_special_tokens=False)["input_ids"]
+    # Qwen3's eos_token is <|im_end|>, the chat template's end-of-turn token (checked on the pinned
+    # tokenizer, and asserted in tests/test_sft_data.py), so the model learns to close its turn.
     completion_ids = tokenizer(target, add_special_tokens=False)["input_ids"] + [tokenizer.eos_token_id]
     if len(prompt_ids) + len(completion_ids) > max_length:
         return "too_long"
@@ -90,6 +105,7 @@ def tokenize_record(tokenizer: Any, record: TaskRecord, max_length: int) -> Toke
 
 
 def build(tokenizer: Any, records: list[TaskRecord], max_length: int) -> tuple[list[TokenizedExample], BuildStats]:
+    """Tokenise every record that qualifies; the rest are counted by skip reason."""
     out, st = [], BuildStats()
     for r in records:
         st.seen += 1

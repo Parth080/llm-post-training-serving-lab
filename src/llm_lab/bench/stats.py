@@ -1,4 +1,8 @@
-"""Latency statistics for the serving benchmark. Percentiles use the nearest-rank method."""
+"""Latency statistics for the serving benchmark.
+
+Percentiles use the nearest-rank method: the reported value is always an observed
+latency, never an interpolation between two requests.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,8 @@ import math
 from collections.abc import Iterable
 
 
-def percentile(values: Iterable[float], p: float) -> float | None:
+def percentile(values: Iterable[float | None], p: float) -> float | None:
+    """Nearest-rank `p`-th percentile (0 < p <= 100), ignoring None; None if no values."""
     xs = sorted(v for v in values if v is not None)
     if not xs:
         return None
@@ -15,6 +20,7 @@ def percentile(values: Iterable[float], p: float) -> float | None:
 
 
 def dist(values: Iterable[float | None]) -> dict:
+    """Count, mean and p50/p95/p99 of the non-None values, rounded to 4 decimals."""
     xs = [v for v in values if v is not None]
     if not xs:
         return {"n": 0, "mean": None, "p50": None, "p95": None, "p99": None}

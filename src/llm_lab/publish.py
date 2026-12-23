@@ -36,6 +36,7 @@ def scrub(folder: Path, token: str | None) -> list[str]:
     return redacted
 
 
+# Byte-level forms of the common token formats (HF, Kaggle, GitHub), for binary files.
 _CRED_BYTES = re.compile(rb"hf_[A-Za-z0-9]{30,}|KGAT_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{30,}")
 
 

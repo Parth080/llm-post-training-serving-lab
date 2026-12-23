@@ -70,6 +70,8 @@ class ExpectAnswer(_Frozen):
 
 class ExpectAbstain(_Frozen):
     kind: Literal["abstain"] = "abstain"
+    # The reason a good abstention would give. The verifier records whether a reply's reason
+    # matches but does not grade it.
     reason: Literal[ABSTAIN_REASONS]  # type: ignore[valid-type]
 
 
@@ -111,6 +113,7 @@ class TaskRecord(_Frozen):
 
 
 def read_records(path: str | Path) -> Iterator[TaskRecord]:
+    """Stream and validate records from a JSONL file. Errors name the file and line."""
     with open(path, encoding="utf-8") as f:
         for line_no, line in enumerate(f, 1):
             if line.strip():
@@ -121,6 +124,7 @@ def read_records(path: str | Path) -> Iterator[TaskRecord]:
 
 
 def write_records(path: str | Path, records: list[TaskRecord]) -> None:
+    """Write records as JSONL with sorted keys, so equal records give byte-identical files."""
     with open(path, "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r.model_dump(mode="json"), ensure_ascii=False, sort_keys=True) + "\n")

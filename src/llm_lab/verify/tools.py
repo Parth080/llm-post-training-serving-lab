@@ -29,7 +29,7 @@ _TYPE_ALIASES = {
     "str": "string",
     "list": "array",
 }
-_MAX_SCHEMA_DEPTH = 8
+_MAX_SCHEMA_DEPTH = 8  # nesting limit when walking argument values against a schema
 
 
 def tool_index(tools: Iterable[dict]) -> dict[str, dict]:
@@ -118,6 +118,7 @@ def check_call_schema(call: dict, tools: dict[str, dict]) -> list[str]:
 
 # ---------------------------------------------------------------- argument correctness
 
+# BFCL's string normalisation deletes these characters before comparing.
 _STRIP = str.maketrans("", "", string.whitespace + ",./-_*^")
 
 
@@ -127,6 +128,7 @@ def normalize_string(s: str) -> str:
 
 
 def values_equal(actual: Any, expected: Any) -> bool:
+    """BFCL-style equality: bools only equal bools, ints equal same-valued floats, strings are normalised."""
     if isinstance(actual, bool) or isinstance(expected, bool):
         return isinstance(actual, bool) and isinstance(expected, bool) and actual == expected
     if isinstance(actual, int | float) and isinstance(expected, int | float):

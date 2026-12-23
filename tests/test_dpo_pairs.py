@@ -119,3 +119,34 @@ def test_syntax_pairs_with_abstain_chosen_are_dropped():
     assert [p.rejected_category for p in pairs] == ["syntax"]
     kept, report = balance_abstain_direction(pairs, seed=1)
     assert kept == [] and report["dropped_syntax_with_abstain_chosen"] == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "is_abstain"),
+    [
+        (ABST, True),
+        ('{"type":"abstain","reason":"insufficient_evidence"}', True),  # compact separators
+        ('  {\n  "type" : "abstain", "reason": "no_suitable_tool"}', True),
+        ('{"reason": "insufficient_evidence", "type": "abstain"}', True),  # type not first
+        ('{"type": "abstain", "reason": "insufficient_evidence"', True),  # cut off: same leading tokens
+        (ABST + "\nI hope this helps!", True),
+        (ANS, False),
+        ('{"type": "answer", "answer": "abstain"}', False),
+        ('{"reason": "insufficient_evidence", "type": "abstain"', False),  # unparseable and type not first
+        ("I cannot answer that.", False),
+    ],
+)
+def test_is_abstain_reply(text, is_abstain):
+    from llm_lab.dpo_pairs import is_abstain_reply
+
+    assert is_abstain_reply(text) is is_abstain
+
+
+def test_abstain_direction_handles_compact_json():
+    from llm_lab.dpo_pairs import abstain_direction
+
+    compact = '{"type":"abstain","reason":"insufficient_evidence"}'
+    pairs = pairs_for_record(qa(answerable=False), [WRONG, compact], seed=1, synthetic=False)
+    assert [abstain_direction(p) for p in pairs] == ["chosen"]
+    pairs = pairs_for_record(qa(), [ANS, compact], seed=1, synthetic=False)
+    assert [abstain_direction(p) for p in pairs] == ["rejected"]

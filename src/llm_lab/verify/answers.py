@@ -1,4 +1,8 @@
-"""Answer comparison: exact numeric match (GSM8K-style), SQuAD-style text match, choice letters."""
+"""Answer comparison: exact numeric match (GSM8K-style), SQuAD-style text match, choice letters.
+
+Which comparison applies is fixed per record by `expected.match`; there is no fallback
+from one to another.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,8 @@ from collections import Counter
 from fractions import Fraction
 from typing import Any
 
-_NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)$")
+_NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)$")  # plain decimals only; no exponents
+_MAX_NUMBER_CHARS = 64  # bounds Fraction() work on adversarial digit strings
 
 
 def parse_number(value: Any) -> Fraction | None:
@@ -24,22 +29,31 @@ def parse_number(value: Any) -> Fraction | None:
         return None
     s = value.strip().replace(",", "").replace(" ", "")
     s = s.removeprefix("$").removesuffix("%")
-    if not _NUMBER.match(s) or len(s) > 64:
+    if not _NUMBER.match(s) or len(s) > _MAX_NUMBER_CHARS:
         return None
     return Fraction(s)
 
 
 def numeric_match(pred: Any, golds: list[Any]) -> bool:
+    """True if `pred` equals any gold exactly as a rational number (so "3.0" matches "3")."""
     p = parse_number(pred)
     return p is not None and any(p == parse_number(g) for g in golds)
 
 
-# SQuAD v2 official normalisation, plus NFC Unicode.
 _ARTICLES = re.compile(r"\b(a|an|the)\b")
 _PUNCT = set(string.punctuation)
 
 
 def normalize_text(s: str) -> str:
+    """The official SQuAD v2 answer normalisation, plus NFC Unicode.
+
+    Lower-case, delete ASCII punctuation, drop articles, collapse whitespace. It is kept
+    verbatim so EM and F1 stay comparable with published SQuAD numbers, quirks included:
+    punctuation inside numbers is deleted, so "3.0" normalises to "30" and does not match
+    "3", while "3.5" matches "35". On the stored evaluation runs this changed no grade:
+    every text-match prediction that parses as a number grades the same under an exact
+    numeric comparison.
+    """
     s = unicodedata.normalize("NFC", s).lower()
     s = "".join(ch for ch in s if ch not in _PUNCT)
     s = _ARTICLES.sub(" ", s)
@@ -47,6 +61,7 @@ def normalize_text(s: str) -> str:
 
 
 def text_exact_match(pred: Any, golds: list[Any]) -> bool:
+    """SQuAD exact match after `normalize_text`. Numeric predictions are compared as their str()."""
     if not isinstance(pred, str | int | float) or isinstance(pred, bool):
         return False
     p = normalize_text(str(pred))

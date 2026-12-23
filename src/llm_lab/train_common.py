@@ -1,8 +1,8 @@
 """Shared training helpers: mixture sampling, run identity, checkpoint publishing and resume.
 
 Checkpoint protocol (same for SFT, DPO and GRPO):
-- Every save writes identity.json (config and data digests, git sha, step) into the
-  checkpoint folder.
+- Every save writes identity.json into the checkpoint folder: `identity()` (config and
+  data digests, git sha) plus the global step, which the training script adds at save time.
 - The folder is uploaded to the HF repo under checkpoints/<run_name>/checkpoint-<step>/.
 - A COMPLETE marker is uploaded only after every file is synced. A checkpoint without
   the marker is ignored.
@@ -54,10 +54,16 @@ def sample_mixture(
 
 
 def digest(obj: Any) -> str:
+    """SHA-256 of `obj` as canonical JSON (sorted keys; non-JSON values via str)."""
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def identity(config: dict, data_summary: dict, git_sha: str | None) -> dict:
+    """What a checkpoint must share with the current run to be resumed (see `same_run`).
+
+    `data_summary` is the data manifest summary (data/manifests/<version>/summary.json).
+    The step is not included; callers add it when writing identity.json.
+    """
     return {
         "config_sha256": digest(config),
         "data_version": data_summary["version"],
@@ -77,6 +83,7 @@ _CKPT = re.compile(r"checkpoint-(\d+)$")
 
 
 def latest_complete_local(output_dir: Path) -> Path | None:
+    """Newest `checkpoint-N` folder under `output_dir` that has a COMPLETE marker."""
     done = [p for p in output_dir.glob("checkpoint-*") if (p / COMPLETE).exists() and _CKPT.search(p.name)]
     return max(done, key=lambda p: int(_CKPT.search(p.name).group(1)), default=None)
 

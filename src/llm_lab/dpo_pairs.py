@@ -21,12 +21,14 @@ detail), so a reader can tell policy behaviour from constructed contrasts.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter
 from dataclasses import asdict, dataclass
 
 from llm_lab.prompts import reply_text
 from llm_lab.records import TaskRecord
 from llm_lab.verify import ModelOutput, Verdict, verify
+from llm_lab.verify.parse import parse_strict
 
 PAIRS_VERSION = "dpo-pairs/1"
 
@@ -138,19 +140,31 @@ def select_balanced(pairs: list[Pair], caps: dict[str, int], seed: int) -> tuple
 
 # ---------------------------------------------------------------- abstention direction balance
 #
-# Lesson from DPO v1: balancing by rejection *category* is not enough. In the reading pairs the
-# abstain reply was the chosen side 415 times and the rejected side 323 times, and because the
-# abstain reply is one identical string, DPO pooled that surplus into it: false refusals on answerable
-# SQuAD questions rose from 8.0% (SFT) to 46.6%. So pairs are also balanced by *direction*.
+# Balancing by rejection category is not enough. An abstain reply is nearly one fixed string, so
+# if it sits on the chosen side more often than on the rejected side, DPO pools that surplus into
+# it. A recipe balanced only by category had 415 abstain-chosen against 323 abstain-rejected
+# reading pairs, and false refusals on answerable SQuAD questions rose from 8.0% (SFT) to 46.6%.
+# So pairs are also balanced by direction.
 
-ABSTAIN_PREFIX = '{"type": "abstain"'
+# A reply that starts like an abstain object. It also catches cut-off or otherwise broken
+# abstentions: DPO still pushes on their shared leading tokens.
+_ABSTAIN_START = re.compile(r'\{\s*"type"\s*:\s*"abstain"')
+
+
+def is_abstain_reply(text: str) -> bool:
+    """True if `text` starts like an abstain object, or parses as one with `type` in any position."""
+    s = text.strip()
+    if _ABSTAIN_START.match(s):
+        return True
+    parsed = parse_strict(s)
+    return parsed.ok and isinstance(parsed.value, dict) and parsed.value.get("type") == "abstain"
 
 
 def abstain_direction(p: Pair) -> str:
     """'chosen' if the abstain reply is the preferred side, 'rejected' if it is the dispreferred side, else 'none'."""
-    if p.chosen.lstrip().startswith(ABSTAIN_PREFIX):
+    if is_abstain_reply(p.chosen):
         return "chosen"
-    if p.rejected.lstrip().startswith(ABSTAIN_PREFIX):
+    if is_abstain_reply(p.rejected):
         return "rejected"
     return "none"
 

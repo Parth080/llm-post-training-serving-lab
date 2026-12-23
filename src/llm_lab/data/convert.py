@@ -17,17 +17,18 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from llm_lab.contract import MAX_CALLS, MAX_REASONING_CHARS
 from llm_lab.data.sources import SourceFile
 from llm_lab.data.text import fingerprint, short_hash, words
 from llm_lab.records import TaskRecord
 from llm_lab.verify import VERIFIER_VERSION, ModelOutput, verify
 from llm_lab.verify.tools import NESTED, check_call_schema, tool_index
 
-MAX_REASONING_CHARS = 2000  # mirrors contract.MAX_REASONING_CHARS
-
 
 @dataclass
 class ConvertStats:
+    """Per-source counts: rows seen, records kept, and skipped rows by reason."""
+
     seen: int = 0
     kept: int = 0
     skipped: Counter = field(default_factory=Counter)
@@ -58,6 +59,7 @@ def _record(src: SourceFile, local_id: str, **fields: Any) -> TaskRecord:
 
 
 def _number(s: str) -> int | float:
+    """A validated decimal string as an int when it has no fraction, else a float."""
     return int(s) if re.fullmatch(r"-?\d+", s) else float(s)
 
 
@@ -100,12 +102,15 @@ def gsm8k(rows: Iterable[dict], src: SourceFile) -> tuple[list[TaskRecord], Conv
 
 
 def squad_prompt(context: str, question: str) -> str:
+    """The SQuAD user turn. bench.workloads.passage_of relies on the blank line before "Question:"."""
     return f"Context:\n{context.strip()}\n\nQuestion: {question.strip()}"
 
 
 def squad_v2(rows: Iterable[dict], src: SourceFile) -> tuple[list[TaskRecord], ConvertStats]:
     """Questions with no gold answers are unanswerable: the correct reply is to abstain.
-    Group = Wikipedia article, so questions about one article never straddle splits."""
+
+    Group = Wikipedia article, so questions about one article never straddle splits.
+    """
     out, st = [], ConvertStats()
     for row in rows:
         st.seen += 1
@@ -185,11 +190,20 @@ def _bfcl_value(v: Any) -> Any:
 
 
 def _bfcl_accept(vals: list) -> dict:
+    """BFCL marks an omittable parameter by listing "" among its acceptable values."""
     return {"values": [_bfcl_value(v) for v in vals if v != ""], "may_omit": "" in vals}
 
 
+_OMIT = object()  # sentinel: leave the parameter out of the reply
+
+
 def _first_valid(param: str, accept: dict, schema_index: dict, tool: str, required: set[str]) -> tuple[bool, Any]:
-    """Pick a reply for one parameter that is both acceptable and schema-valid: omit if allowed, else a value."""
+    """Pick a reply for one parameter that is both acceptable and schema-valid: omit if allowed, else a value.
+
+    Top-level acceptable values are tried in order. Each is checked alone, so only errors
+    about this parameter count (codes look like "wrong_type:param.field[0]"); errors for
+    other required parameters, absent from the one-parameter call, are ignored.
+    """
     if accept.get("may_omit") and param not in required:
         return True, _OMIT
     for v in accept["values"]:
@@ -200,10 +214,17 @@ def _first_valid(param: str, accept: dict, schema_index: dict, tool: str, requir
     return False, None
 
 
-_OMIT = object()
-
-
 def _canonical(v: Any) -> Any:
+    """One concrete value for an acceptable value, resolving `$nested` dicts.
+
+    For a `$nested` dict this is not a search: each field takes its first acceptable value,
+    and fields that are omittable (or have no values) are left out, even if the tool schema
+    requires them. If that single candidate fails the schema or the verifier, `solvable_reply`
+    returns None and `bfcl` drops the item as ground_truth_conflicts_schema, even if another
+    combination would have passed. On the pinned BFCL revision this loses nothing: of the 19
+    items dropped that way, an exhaustive search over acceptable-value combinations (omissions
+    included) makes none pass. The narrow resolution is kept so data-v1 stays reproducible.
+    """
     if isinstance(v, dict) and set(v) == {NESTED}:
         return {k: _canonical(a["values"][0]) for k, a in v[NESTED].items() if a["values"] and not a.get("may_omit")}
     if isinstance(v, list):
@@ -212,8 +233,12 @@ def _canonical(v: Any) -> Any:
 
 
 def solvable_reply(record: TaskRecord) -> dict | None:
-    """A reply that the verifier scores correct, or None if the item's own ground truth
-    contradicts its tool schemas (no model could pass it under the strict schema check)."""
+    """A reply built from the ground truth that the verifier scores correct, or None.
+
+    None means the item's ground truth, as resolved here, contradicts its tool schemas,
+    so no reply could pass the strict schema check. See `_canonical` for the cases where
+    the resolution is too narrow.
+    """
     if record.expected.kind != "tool_call":
         return None
     index = tool_index(record.tools)
@@ -302,7 +327,10 @@ _XLAM_TYPES = {
 
 
 def xlam_tool_schema(tool: dict) -> tuple[dict, list[str]]:
-    """xLAM parameters are {name: {"type": "str, optional", "default": ...}}; convert to JSON Schema."""
+    """xLAM parameters are {name: {"type": "str, optional", "default": ...}}; convert to JSON Schema.
+
+    Returns the OpenAI-style tool and the raw type strings that could not be mapped (typed "any").
+    """
     props, required, unknown = {}, [], []
     for name, spec in (tool.get("parameters") or {}).items():
         raw = str(spec.get("type", "any"))
@@ -339,7 +367,7 @@ def xlam(rows: Iterable[dict], src: SourceFile) -> tuple[list[TaskRecord], Conve
             continue
         tools = [t for t, _ in converted]
         calls = [{"name": a["name"], "arguments": a.get("arguments") or {}} for a in answers]
-        if not calls or len(calls) > 8:
+        if not calls or len(calls) > MAX_CALLS:
             st.skipped["call_count"] += 1
             continue
         index = tool_index(tools)
@@ -368,6 +396,9 @@ def xlam(rows: Iterable[dict], src: SourceFile) -> tuple[list[TaskRecord], Conve
     return out, st
 
 
+_IRRELEVANCE_TRIES = 20  # random tool sets tried per query before giving up on it
+
+
 def xlam_irrelevance(
     records: list[TaskRecord], src: SourceFile, n: int, seed: int, max_overlap: float = 0.05
 ) -> tuple[list[TaskRecord], ConvertStats]:
@@ -389,7 +420,7 @@ def xlam_irrelevance(
         base = records[i]
         own = {t["function"]["name"] for t in base.tools}
         q = set(words(base.messages[-1].content))
-        for _ in range(20):
+        for _ in range(_IRRELEVANCE_TRIES):
             other = records[rng.randrange(len(records))]
             names = {t["function"]["name"] for t in other.tools}
             if names & own:
