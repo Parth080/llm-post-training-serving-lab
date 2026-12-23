@@ -1,4 +1,9 @@
-"""Check that the HF_API_TOKEN Kaggle secret is readable and has write access. Never prints the token."""
+"""Diagnostic: check that the HF_API_TOKEN Kaggle Secret is readable, and report its role and scopes.
+
+Run it by hand after attaching the secret to a notebook: replace <kaggle-user> in kernel-metadata.json,
+then `kaggle kernels push -p scripts/kaggle/secret_check`. Never prints the token itself; the output
+names the HF user and the token's scopes, so confirm it can write to LLM_LAB_HF_REPO.
+"""
 
 import json
 

@@ -5,7 +5,7 @@ served_name = "qwen3-1.7b"
 max_model_len = 8192          # same as the offline evaluation
 max_tokens = 512              # same as the offline evaluation
 temperature = 0.0
-request_timeout_s = 300
+request_timeout_s = 300       # total per request, streaming included
 ready_timeout_s = 1800        # first start JIT-compiles kernels on 4 CPUs
 engine_time_budget_s = 9000   # per engine; remaining workloads are skipped (and recorded) past this
 
@@ -35,6 +35,9 @@ grpo_large = "eval-grpo-large-zero-20261221T080352Z-b1a7a37"
 
 # Memory: vLLM sets total GPU use, SGLang the static share (weights + KV cache). The flags differ in
 # meaning, so the resulting KV-cache capacity is read from each server's log and reported.
+# `pip` must match the pin the Kaggle runner installs (scripts/kaggle/runner/runner.py); bench_serving.py
+# refuses to run when the installed engine is a different version. `fallback_flags` are added on a
+# second start attempt if the first one does not become ready.
 [engines.vllm]
 port = 8000
 pip = "vllm==0.35.0"

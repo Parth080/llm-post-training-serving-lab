@@ -1,11 +1,21 @@
 """Turn the raw benchmark rows of both engines into tables, JSON, CSV and plots (laptop only).
 
-    uv run python scripts/bench_report.py --runs DIR_VLLM DIR_SGLANG --out artifacts/bench
+    uv run python scripts/bench_report.py --runs DIR_VLLM DIR_SGLANG [--out artifacts/bench]
+        [--config configs/bench.toml] [--offline-root artifacts/modal/jobs]
 
-Every number is recomputed from requests.jsonl (not copied from run.json), then cross-checked against
-the summaries the run itself saved; any disagreement is printed and recorded. Checks first:
-  - both engines ran the same manifest (same digest), and every manifest request has exactly one row;
-  - request totals = ok + errors + timeouts + skipped.
+--runs takes exactly two run directories written by scripts/bench_serving.py: one vLLM run and one
+SGLang run of the main benchmark (not --followup runs). --offline-root is where the offline evaluation
+runs named in [offline_eval] of the config live (`<offline-root>/*/runs/<run>/predictions.jsonl`).
+
+Checks first, and stops with an error if any fails:
+  - one vLLM and one SGLang run, both with a recorded manifest digest, and the digests are equal;
+  - each manifest.jsonl hashes to the digest its run recorded.
+Then every number is recomputed from requests.jsonl (not copied from run.json) and cross-checked:
+  - every expected cell exists and completed; every manifest request has exactly one row per cell;
+  - every row has a known status (ok, error, timeout, skipped), and ok + error + timeout + skipped
+    equals the manifest size of the cell;
+  - recomputed ok / error / timeout / truncated counts equal the summaries the run saved.
+Outputs are written either way, so problems can be inspected; any problem makes the exit code 1.
 
 Writes <out>/bench_results.json, bench_cells.csv, quality.csv and plots/*.png.
 """
@@ -14,20 +24,27 @@ from __future__ import annotations
 
 import argparse
 import csv
-import glob
 import json
 import re
 import sys
 import tomllib
-from collections import defaultdict
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
+from bench_serving import cell_plan  # noqa: E402  (the benchmark's own list of cells)
+from llm_lab.bench import workloads as W  # noqa: E402
 from llm_lab.bench.stats import summarize  # noqa: E402
 
 TASK_OF = {"tool_use": "tool use", "grounded_qa": "reading", "math": "math", "regression": "MMLU"}
+ENGINES = ("vllm", "sglang")
+# Every status bench_serving.py can write for a measured request.
+STATUSES = ("ok", "error", "timeout", "skipped")
+# Summary fields that are recomputed from the rows and must equal what the run saved.
+CHECKED_SUMMARY_FIELDS = ("ok", "errors", "timeouts", "truncated")
 
 
 def read_jsonl(path: Path | str) -> list[dict]:
@@ -42,53 +59,95 @@ def load(run_dir: Path) -> dict:
     return {"dir": run_dir, "run": run, "rows": rows, "manifest": manifest}
 
 
-def offline_rows(cfg: dict) -> dict[str, dict[str, dict]]:
+def check_runs(engines: list[dict]) -> list[str]:
+    """Errors that make a comparison meaningless: wrong set of runs, or different or unverifiable manifests."""
+    names = [e["run"].get("engine") for e in engines]
+    if sorted(names) != sorted(ENGINES):
+        return [f"need exactly one run per engine {list(ENGINES)}, got {names}"]
+    errors = []
+    for e in engines:
+        run, name = e["run"], e["run"]["engine"]
+        if run.get("followup"):
+            errors.append(f"{name}: {run.get('run_id')} is a follow-up run; this report covers the main benchmark")
+        recorded = (run.get("manifest") or {}).get("sha256")
+        if not recorded:
+            errors.append(f"{name}: run.json records no manifest digest")
+            continue
+        actual = W.manifest_digest([W.Request(**q) for q in e["manifest"]])
+        if actual != recorded:
+            errors.append(f"{name}: manifest.jsonl hashes to {actual[:12]}, run.json records {recorded[:12]}")
+    digests = {e["run"]["engine"]: (e["run"].get("manifest") or {}).get("sha256") for e in engines}
+    if not errors and len(set(digests.values())) != 1:
+        errors.append(f"engines ran different manifests: {digests}")
+    return errors
+
+
+def offline_rows(cfg: dict, offline_root: Path) -> dict[str, dict[str, dict]]:
     out = {}
     for key, run in cfg["offline_eval"].items():
-        f = glob.glob(str(ROOT / "artifacts" / "modal" / "jobs" / "*" / "runs" / run / "predictions.jsonl"))
-        if not f:
-            sys.exit(f"offline predictions for {key} ({run}) not found locally")
-        out[key] = {r["id"]: r for r in read_jsonl(f[0])}
+        found = sorted(offline_root.glob(f"*/runs/{run}/predictions.jsonl"))
+        if len(found) != 1:
+            sys.exit(f"expected one predictions.jsonl for {key} ({run}) under {offline_root}, found {len(found)}")
+        out[key] = {r["id"]: r for r in read_jsonl(found[0])}
     return out
 
 
-def integrity(e: dict) -> dict:
-    measured = [r for r in e["rows"] if r["workload"] not in ("warmup", "check")]
-    by_req = defaultdict(int)
-    for r in measured:
-        by_req[(r["request_id"], r["cell"])] += 1
-    cells = e["run"].get("cells", {})
-    problems = []
-    for cell, s in cells.items():
-        if s.get("status") != "complete":
-            problems.append(f"{cell}: {s.get('status')} ({s.get('reason')})")
+def measured_rows(e: dict) -> list[dict]:
+    return [r for r in e["rows"] if r["workload"] != "warmup"]
+
+
+def integrity(e: dict, cfg: dict) -> dict:
+    """Row-level checks of one run against its manifest and the cells the benchmark plans."""
+    run, rows = e["run"], measured_rows(e)
+    cells = run.get("cells", {})
+    expected = [name for name, _, _ in cell_plan(cfg, bool(run.get("smoke")))]
+    manifest_ids: dict[str, set[str]] = {}
+    for q in e["manifest"]:
+        manifest_ids.setdefault(q["workload"], set()).add(q["request_id"])
+    problems = [f"{cell}: missing from run.json" for cell in expected if cell not in cells]
+    problems += [f"{cell}: not a planned cell" for cell in cells if cell not in expected]
+    unlisted = sorted({r["cell"] for r in rows} - set(cells))
+    problems += [f"{cell}: has rows but run.json does not list it" for cell in unlisted]
+    for cell, saved in cells.items():
+        if saved.get("status") != "complete":
+            problems.append(f"{cell}: {saved.get('status')} ({saved.get('reason')})")
             continue
-        rows = [r for r in measured if r["cell"] == cell]
-        wl = cell.split("@")[0]
-        n_manifest = sum(q["workload"] == wl for q in e["manifest"])
-        if len(rows) != n_manifest:
-            problems.append(f"{cell}: {len(rows)} rows for {n_manifest} manifest requests")
-        dup = [k for k, v in by_req.items() if k[1] == cell and v != 1]
-        if dup:
-            problems.append(f"{cell}: {len(dup)} duplicated request rows")
-        statuses = defaultdict(int)
-        for r in rows:
-            statuses[r["status"]] += 1
-        if sum(statuses.values()) != len(rows):
-            problems.append(f"{cell}: status counts do not add up")
+        workload = cell.split("@")[0]
+        want = manifest_ids.get(workload, set())
+        cell_rows = [r for r in rows if r["cell"] == cell]
+        ids = Counter(r["request_id"] for r in cell_rows)
+        statuses = Counter(r["status"] for r in cell_rows)
+        unknown = {s: n for s, n in statuses.items() if s not in STATUSES}
+        if unknown:
+            problems.append(f"{cell}: unknown statuses {unknown}")
+        if sum(statuses[s] for s in STATUSES) != len(want):
+            problems.append(f"{cell}: {dict(statuses)} does not add up to {len(want)} manifest requests")
+        if dup := sorted(i for i, n in ids.items() if n > 1):
+            problems.append(f"{cell}: {len(dup)} requests have more than one row")
+        if missing := want - ids.keys():
+            problems.append(f"{cell}: {len(missing)} manifest requests have no row")
+        if extra := ids.keys() - want:
+            problems.append(f"{cell}: {len(extra)} rows are not in the manifest")
+        if (saved_skipped := saved.get("skipped_prompt_too_long", 0)) != statuses["skipped"]:
+            problems.append(f"{cell}: run.json says {saved_skipped} skipped, rows say {statuses['skipped']}")
+        if (flush := saved.get("cache_flush") or {}).get("http") != 200:
+            problems.append(f"{cell}: prefix-cache flush before the cell failed ({flush})")
+        recomputed = summarize([r for r in cell_rows if r["status"] != "skipped"])
+        if diff := [k for k in CHECKED_SUMMARY_FIELDS if recomputed[k] != saved.get(k)]:
+            problems.append(f"{cell}: recomputed {diff} differ from the saved summary")
     return {"problems": problems, "cells": len(cells)}
 
 
 def cell_table(e: dict) -> list[dict]:
     out = []
-    measured = [r for r in e["rows"] if r["workload"] not in ("warmup", "check")]
+    measured = measured_rows(e)
     for cell, saved in e["run"].get("cells", {}).items():
         if saved.get("status") != "complete":
             out.append({"engine": e["run"]["engine"], "cell": cell, "status": saved.get("status")})
             continue
         rows = [r for r in measured if r["cell"] == cell and r["status"] != "skipped"]
         s = summarize(rows)
-        mism = [k for k in ("ok", "errors", "timeouts", "truncated") if s[k] != saved.get(k)]
+        mism = [k for k in CHECKED_SUMMARY_FIELDS if s[k] != saved.get(k)]
         row = {
             "engine": e["run"]["engine"],
             "cell": cell,
@@ -250,20 +309,25 @@ def plots(cells: list[dict], out: Path) -> list[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--runs", nargs="+", required=True, help="bench run directories (one per engine)")
-    ap.add_argument("--out", default=str(ROOT / "artifacts" / "bench"))
-    ap.add_argument("--config", default=str(ROOT / "configs" / "bench.toml"))
+    ap = argparse.ArgumentParser(description="Report and cross-check one vLLM and one SGLang benchmark run.")
+    ap.add_argument("--runs", nargs=2, required=True, metavar="RUN_DIR", help="one vLLM and one SGLang run directory")
+    ap.add_argument("--out", default=str(ROOT / "artifacts" / "bench"), help="output directory")
+    ap.add_argument("--config", default=str(ROOT / "configs" / "bench.toml"), help="benchmark config the runs used")
+    ap.add_argument(
+        "--offline-root",
+        default=str(ROOT / "artifacts" / "modal" / "jobs"),
+        help="directory holding the offline evaluation runs (<root>/*/runs/<run>/predictions.jsonl)",
+    )
     args = ap.parse_args()
     cfg = tomllib.loads(Path(args.config).read_text())
     engines = [load(Path(d)) for d in args.runs]
-    digests = {e["run"]["engine"]: e["run"].get("manifest", {}).get("sha256") for e in engines}
-    if len(set(digests.values())) != 1:
-        sys.exit(f"engines ran different manifests: {digests}")
-    offline = offline_rows(cfg)
+    if errors := check_runs(engines):
+        sys.exit("refusing to compare these runs:\n  " + "\n  ".join(errors))
+    engines.sort(key=lambda e: ENGINES.index(e["run"]["engine"]))
+    offline = offline_rows(cfg, Path(args.offline_root))
     result = {
         "runs": [e["run"]["run_id"] for e in engines],
-        "manifest_sha256": next(iter(digests.values())),
+        "manifest_sha256": engines[0]["run"]["manifest"]["sha256"],
         "engines": {},
     }
     all_cells, all_quality = [], []
@@ -289,7 +353,7 @@ def main() -> int:
                     for k, v in ((r.get("adapter_check") or {}).get("models") or {}).items()
                 }
             },
-            "integrity": integrity(e),
+            "integrity": integrity(e, cfg),
             "cells": cells,
             "quality": q,
             "json_paired": json_pairs(e),
@@ -311,14 +375,18 @@ def main() -> int:
             w.writeheader()
             for r in rows:
                 w.writerow({k: (json.dumps(v) if isinstance(v, (list, dict)) else v) for k, v in r.items()})
+    failed = False
     for eng, info in result["engines"].items():
-        print(
-            f"\n== {eng} ({info['run_id']}, {info['status']}); "
-            f"integrity problems: {info['integrity']['problems'] or 'none'}"
-        )
-        bad = [c["cell"] for c in info["cells"] if c.get("mismatch_vs_saved")]
-        print("recomputed vs saved summaries:", "agree" if not bad else f"DISAGREE in {bad}")
+        problems = info["integrity"]["problems"]
+        if info["status"] != "complete":
+            problems = [f"run status is {info['status']!r}", *problems]
+        failed |= bool(problems)
+        print(f"\n== {eng} ({info['run_id']}, {info['status']})")
+        print("integrity:", "ok" if not problems else "PROBLEMS\n  " + "\n  ".join(problems))
     print("\nwrote", out / "bench_results.json")
+    if failed:
+        print("FAILED: integrity problems above; the outputs are written for inspection only", file=sys.stderr)
+        return 1
     return 0
 
 

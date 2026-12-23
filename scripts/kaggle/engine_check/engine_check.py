@@ -1,4 +1,9 @@
-"""Check that vLLM and SGLang can serve the candidate model on a Kaggle T4.
+"""Diagnostic: check that vLLM and SGLang can serve the model with a LoRA adapter on a Kaggle T4.
+
+Run it by hand when changing an engine pin or the GPU image, before a benchmark: replace <kaggle-user>
+in kernel-metadata.json, then `kaggle kernels push -p scripts/kaggle/engine_check --accelerator
+NvidiaTeslaT4`. It is standalone (no project code, no HF token: the base model is public). The pins
+below should match configs/bench.toml and scripts/kaggle/runner/runner.py.
 
 For each engine, in its own virtual environment:
   1. install the pinned build,
@@ -6,7 +11,7 @@ For each engine, in its own virtual environment:
   3. send a plain request, a JSON-schema-constrained request, a tool-call request,
      a streaming request and an adapter request,
   4. record pass/fail, latency, peak GPU memory and the raw outputs,
-  5. stop only the server this script started.
+  5. stop the server's process group (and nothing else).
 
 The test adapter is randomly initialised, so the adapter request should change the
 output relative to the base model. That shows the adapter is applied, not ignored.
@@ -15,6 +20,7 @@ Results go to engine_check.json; server logs and pip freezes sit next to it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -39,6 +45,9 @@ MAX_LEN = 4096
 INSTALL_TIMEOUT_S = 1500
 READY_TIMEOUT_S = 1500  # first start may JIT-compile kernels on 4 CPUs
 REQUEST_TIMEOUT_S = 120
+STOP_GRACE_S = 60  # SIGTERM -> SIGKILL
+GPU_IDLE_MIB = 1000  # below this the previous server's memory counts as released
+GPU_RELEASE_WAIT_S = 60
 
 ENGINES = {
     "vllm": {
@@ -489,24 +498,53 @@ def make_test_adapter(model_dir: str) -> dict:
 # ---------------------------------------------------------------- engine run
 
 
-def stop(proc: subprocess.Popen) -> dict:
-    if proc.poll() is not None:
-        return {"already_exited": proc.returncode}
-    pgid = os.getpgid(proc.pid)
-    os.killpg(pgid, signal.SIGTERM)
+def _group_alive(pgid: int) -> bool:
     try:
-        proc.wait(timeout=60)
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # macOS answers EPERM for a group whose only members are zombies
+        return False
+    return True
+
+
+def stop(proc: subprocess.Popen) -> dict:
+    """Stop the server's whole process group (started with start_new_session=True, so pgid == pid).
+
+    Signalled even when the main process already exited: workers such as the engine core can outlive
+    it and keep holding GPU memory. Nothing outside that group is touched."""
+    pgid = proc.pid
+    exit_code_before = proc.poll()
+    how = "already_gone"
+    if _group_alive(pgid):
         how = "sigterm"
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + STOP_GRACE_S
+        while proc.poll() is None or _group_alive(pgid):  # poll() reaps the leader so it is not a zombie
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.5)
+        if _group_alive(pgid):
+            how = "sigkill"
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=STOP_GRACE_S)
     except subprocess.TimeoutExpired:
-        os.killpg(pgid, signal.SIGKILL)
-        proc.wait(timeout=30)
-        how = "sigkill"
-    for _ in range(30):  # wait for GPU memory to be released before the next engine
+        how += "+leader_not_reaped"
+    deadline = time.monotonic() + GPU_RELEASE_WAIT_S
+    while time.monotonic() < deadline:  # wait for GPU memory to be released before the next engine
         used = gpu_mem_used_mib()
-        if used is not None and used < 1000:
+        if used is None or used < GPU_IDLE_MIB:
             break
         time.sleep(2)
-    return {"stopped_by": how, "gpu_mem_after_mib": gpu_mem_used_mib()}
+    return {
+        "exit_code_before_stop": exit_code_before,
+        "stopped_by": how,
+        "group_alive_after": _group_alive(pgid),
+        "gpu_mem_after_mib": gpu_mem_used_mib(),
+    }
 
 
 def libcuda_link_dir() -> dict:

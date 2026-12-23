@@ -1,16 +1,17 @@
 """Kaggle job runner: one notebook for every GPU job, so the HF secret is attached once.
 
-The launcher (scripts/kaggle/launch.py) uploads a private Kaggle dataset `llm-lab-bundle`
-holding the committed code (code.bundle, a .tar.gz) and job.json, writes JOB_ID below and pushes
-this notebook. The runner then:
+Not run by hand: scripts/kaggle/launch.py uploads a private Kaggle dataset `llm-lab-bundle` holding the
+committed code (code.bundle, a .tar.gz) and job.json, writes JOB_ID below and pushes this notebook.
+The runner then:
   1. checks that the bundle carries this JOB_ID (never runs a stale bundle),
-  2. gets the HF token (Kaggle Secret HF_API_TOKEN, else the private token dataset named in job.json),
+  2. gets the HF token: the Kaggle Secret HF_API_TOKEN, else the optional private token dataset named
+     in job.json (see _token_from_dataset),
   3. downloads the data records from the HF model repo and verifies their sha256,
-  4. installs the pinned engine into its own venv, plus the project code,
-  5. runs the job's commands, logging each,
+  4. installs each pinned engine into its own venv, plus the project code,
+  5. runs the job's commands in order, logging each, and stops at the first one that fails,
   6. redacts the token and anything credential-like, then uploads only runs/ and logs/ to the HF
      repo under runs/ and kaggle-logs/,
-  7. writes job_status.json.
+  7. writes job_status.json (result: complete, command_failed or error), which the launcher checks.
 """
 
 from __future__ import annotations
@@ -25,9 +26,7 @@ import time
 import traceback
 from pathlib import Path
 
-JOB_ID = "__JOB_ID__"
-HF_REPO = ""  # set from job.json (the launcher fills it from the gitignored .env)
-TOKEN_DATASET_SLUG = ""
+JOB_ID = "__JOB_ID__"  # replaced by the launcher
 WORK = Path("/tmp/llm-lab")
 OUT = Path("/kaggle/working")
 CODE = WORK / "code"
@@ -50,6 +49,7 @@ ENVS = {
         "code_deps": True,
     },
 }
+T0 = time.time()
 status: dict = {"job_id": JOB_ID, "steps": []}
 
 
@@ -57,13 +57,15 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def step(name: str, **info) -> None:
+def step(name: str, **info: object) -> None:
+    """Record a finished step in job_status.json (rewritten after every step, so a crash keeps progress)."""
     status["steps"].append({"step": name, "t": round(time.time() - T0, 1), **info})
     (OUT / "job_status.json").write_text(json.dumps(status, indent=2))
     log(f"{name} {info if info else ''}")
 
 
 def sh(cmd: list[str], log_name: str | None = None, env: dict | None = None, check: bool = True) -> int:
+    """Run `cmd`, streaming its output to the notebook log and to logs/<log_name>."""
     log("$ " + " ".join(cmd))
     with open(OUT / "logs" / log_name, "a") if log_name else open(os.devnull, "w") as lf:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -83,23 +85,29 @@ def find_bundle() -> Path:
     raise RuntimeError(f"no bundle with job_id {JOB_ID} under /kaggle/input (dataset version not ready?)")
 
 
-def _token_from_env_files() -> str | None:
-    """Fallback: an .env file in the private token dataset named in job.json. Never logged."""
-    for path in Path("/kaggle/input").rglob("*.env"):
-        if not TOKEN_DATASET_SLUG or TOKEN_DATASET_SLUG not in str(path):
+def _token_from_dataset(slug: str) -> str | None:
+    """Optional fallback: the HF token from a private Kaggle dataset attached to this notebook.
+
+    `slug` is the dataset's name (job.json `token_dataset_slug`, from LLM_LAB_KAGGLE_TOKEN_DATASET). The
+    dataset holds a `*.env` file with a line such as `HF_TOKEN=hf_...`; the first non-empty value whose key
+    contains both "HF" and "TOKEN" is used (an `export ` prefix and quotes are allowed). Never logged.
+    """
+    if not slug:
+        return None
+    for path in sorted(Path("/kaggle/input").rglob("*.env")):
+        if slug not in str(path):  # only files from the named dataset
             continue
         for line in path.read_text().splitlines():
             key, sep, value = line.partition("=")
-            key = key.strip().removeprefix("export ").strip()
-            if sep and "HF" in key.upper() and "TOKEN" in key.upper():
-                value = value.strip().strip("'\"")
-                if value:
-                    return value
+            key = key.strip().removeprefix("export ").strip().upper()
+            value = value.strip().strip("'\"")
+            if sep and "HF" in key and "TOKEN" in key and value:
+                return value
     return None
 
 
-def hf_token() -> str:
-    """Kaggle Secret HF_API_TOKEN first, then the private token dataset."""
+def hf_token(token_dataset_slug: str) -> str:
+    """Kaggle Secret HF_API_TOKEN first, then the optional private token dataset."""
     try:
         from kaggle_secrets import UserSecretsClient
 
@@ -107,13 +115,13 @@ def hf_token() -> str:
         if token:
             status["token_source"] = "kaggle_secret"
             return token
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - no secret attached is expected when the dataset is used
         status["secret_error"] = type(e).__name__
-    token = _token_from_env_files()
+    token = _token_from_dataset(token_dataset_slug)
     if token:
-        status["token_source"] = "hf_token_dataset"
+        status["token_source"] = "token_dataset"
         return token
-    raise RuntimeError("no HF token: attach the HF_API_TOKEN secret or the private token dataset")
+    raise RuntimeError("no HF token: attach the HF_API_TOKEN Kaggle Secret (or the private token dataset)")
 
 
 def libcuda_env() -> dict:
@@ -165,7 +173,8 @@ def scrub(folder: Path, token: str) -> list[str]:
     return redacted
 
 
-def upload(token: str) -> list[str]:
+def upload(token: str, repo: str) -> list[str]:
+    """Scrub, then upload every run folder and the logs to the HF repo. Returns the uploaded run names."""
     from huggingface_hub import HfApi
 
     api = HfApi(token=token)
@@ -176,14 +185,14 @@ def upload(token: str) -> list[str]:
     runs = OUT / "runs"
     for run_dir in sorted(runs.iterdir()) if runs.exists() else []:
         api.upload_folder(
-            repo_id=HF_REPO,
+            repo_id=repo,
             folder_path=str(run_dir),
             path_in_repo=f"runs/{run_dir.name}",
             commit_message=f"Add run {run_dir.name} (job {JOB_ID})",
         )
         done.append(run_dir.name)
     api.upload_folder(
-        repo_id=HF_REPO,
+        repo_id=repo,
         folder_path=str(OUT / "logs"),
         path_in_repo=f"kaggle-logs/{JOB_ID}",
         commit_message=f"Add Kaggle logs for job {JOB_ID}",
@@ -191,29 +200,43 @@ def upload(token: str) -> list[str]:
     return done
 
 
+def run_commands(commands: list[list[str]], env: dict) -> None:
+    """Run the job's commands in order and stop at the first failure.
+
+    Later commands depend on earlier ones (an evaluation loads the adapter a training command wrote), so
+    nothing runs after a failure. Sets status["result"] to "complete" or "command_failed"."""
+    status["result"] = "complete"
+    for i, argv in enumerate(commands):
+        rc = sh(argv, f"command_{i}.log", env=env, check=False)
+        step(f"command_{i}", rc=rc)
+        if rc != 0:
+            status.update(result="command_failed", failed_command=i, skipped_commands=list(range(i + 1, len(commands))))
+            log(f"JOB FAILED: command {i} exited with {rc}; skipping the remaining commands")
+            return
+
+
 def main() -> None:
     (OUT / "logs").mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
-    token = None
+    token, repo = None, None
     try:
         bundle = find_bundle()
         job = json.loads((bundle / "job.json").read_text())
-        global HF_REPO, TOKEN_DATASET_SLUG
-        HF_REPO, TOKEN_DATASET_SLUG = job["hf_repo"], job["token_dataset_slug"]
+        repo = job["hf_repo"]
         status.update({"job": job["job"], "git_sha": job["git_sha"]})
         CODE.mkdir(parents=True, exist_ok=True)
         with tarfile.open(bundle / "code.bundle", "r:gz") as tf:  # .tar.gz under a name Kaggle will not unpack
             tf.extractall(CODE, filter="data")
         (CODE / "GIT_SHA").write_text(job["git_sha"])
         step("bundle", git_sha=job["git_sha"], job=job["job"])
-        token = hf_token()
+        token = hf_token(job["token_dataset_slug"])
         step("secret")
         sys.path.insert(0, str(CODE / "src"))
         from llm_lab.artifacts import DATA_VERSION, REVISION, restore_inputs
 
         if job["data_version"] != DATA_VERSION:
             raise RuntimeError(f"unsupported data version: {job['data_version']}")
-        restore_inputs(CODE, HF_REPO, token=token)
+        restore_inputs(CODE, repo, token=token)
         step("records_verified", hf_revision=REVISION)
         pythons = {}
         for name in job["envs"]:
@@ -225,7 +248,7 @@ def main() -> None:
             "HF_TOKEN": token,
             "CUDA_VISIBLE_DEVICES": "0",
             "PYTHONUNBUFFERED": "1",
-            "LLM_LAB_HF_REPO": HF_REPO,
+            "LLM_LAB_HF_REPO": repo,
         }
 
         def expand(c: str) -> str:
@@ -233,38 +256,34 @@ def main() -> None:
                 return str(pythons[c[len("{python:") : -1]])
             return c.replace("{code}", str(CODE)).replace("{out}", str(OUT)).replace("{job_id}", JOB_ID)
 
-        for i, cmd in enumerate(job["commands"]):
-            argv = [expand(c) for c in cmd]
-            rc = sh(argv, f"command_{i}.log", env=env, check=False)
-            step(f"command_{i}", rc=rc)
-        status["result"] = "complete" if all(s.get("rc", 0) == 0 for s in status["steps"]) else "command_failed"
-    except Exception:  # noqa: BLE001
+        run_commands([[expand(c) for c in cmd] for cmd in job["commands"]], env)
+    except Exception:  # noqa: BLE001 - recorded in job_status.json, which the launcher checks
         status["result"] = "error"
         status["error"] = traceback.format_exc()[-3000:]
         log(status["error"])
     finally:
-        if token:
+        if token and repo:
             try:
-                status["uploaded_runs"] = upload(token)
+                status["uploaded_runs"] = upload(token, repo)
             except Exception:  # noqa: BLE001
                 status["upload_error"] = traceback.format_exc()[-2000:]
+                log("UPLOAD FAILED:\n" + status["upload_error"])
         step("done", result=status.get("result"))
-        if token:
+        if token and repo:
             try:
                 from huggingface_hub import HfApi
 
                 sf = OUT / "job_status.json"
                 sf.write_text(SECRET_RE.sub("[REDACTED]", sf.read_text().replace(token, "[REDACTED]")))
                 HfApi(token=token).upload_file(
-                    path_or_fileobj=str(OUT / "job_status.json"),
+                    path_or_fileobj=str(sf),
                     path_in_repo=f"kaggle-logs/{JOB_ID}/job_status.json",
-                    repo_id=HF_REPO,
+                    repo_id=repo,
                     commit_message=f"Job {JOB_ID} status: {status.get('result')}",
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - the status file stays in the notebook output either way
                 log("status upload failed")
 
 
-T0 = time.time()
 if __name__ == "__main__":
     main()

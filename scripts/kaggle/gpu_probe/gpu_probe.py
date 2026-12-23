@@ -1,8 +1,12 @@
-"""Probe the Kaggle GPU session before installing serving engines.
+"""Diagnostic: probe a Kaggle GPU session before installing serving engines.
 
-Records GPU model, compute capability, driver and CUDA versions, precision
-support, disk, memory, Python, preinstalled ML packages and internet access.
-Writes gpu_probe.json to the working directory and prints it.
+Records GPU model, compute capability, driver and CUDA versions, precision support, disk, memory,
+Python, preinstalled ML packages and internet access. Writes gpu_probe.json to the working directory
+and prints it. Useful when the Kaggle image changes (for example, whether bf16 is real: the T4 reports
+bf16 support but only emulates it, which is why everything here runs in fp16).
+
+Run it by hand: replace <kaggle-user> in kernel-metadata.json, then
+`kaggle kernels push -p scripts/kaggle/gpu_probe --accelerator NvidiaTeslaT4`. Standalone, no secrets.
 """
 
 import importlib.metadata as md
