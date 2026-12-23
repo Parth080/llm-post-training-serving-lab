@@ -13,6 +13,7 @@ Keys:
     LLM_LAB_MODAL_PROFILE      optional; when set, the Modal app refuses any other active profile
     LLM_LAB_MONTHLY_CAP_USD    optional spend guard for Modal; needs LLM_LAB_USD_PER_GPU_HOUR
     LLM_LAB_USD_PER_GPU_HOUR   optional GPU price used for cost estimates and the spend guard
+    LLM_LAB_CKPT_DIR           optional checkpoint root for training runs (default /tmp/llm-lab/ckpt)
 """
 
 from __future__ import annotations
