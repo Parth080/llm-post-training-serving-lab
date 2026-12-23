@@ -1,0 +1,4 @@
+# SGLang serving environment for the benchmark (Linux, CUDA). The benchmark client runs in the vLLM
+# environment; this one only hosts the server.
+#   uv venv .venv-sglang && uv pip install --python .venv-sglang -r requirements/sglang.txt
+sglang==1.0.0

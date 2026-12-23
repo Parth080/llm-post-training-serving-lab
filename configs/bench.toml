@@ -35,7 +35,7 @@ grpo_large = "eval-grpo-large-zero-20261221T080352Z-b1a7a37"
 
 # Memory: vLLM sets total GPU use, SGLang the static share (weights + KV cache). The flags differ in
 # meaning, so the resulting KV-cache capacity is read from each server's log and reported.
-# `pip` must match the pin the Kaggle runner installs (scripts/kaggle/runner/runner.py); bench_serving.py
+# `pip` must match requirements/*.txt (tests/test_requirements.py checks it); bench_serving.py
 # refuses to run when the installed engine is a different version. `fallback_flags` are added on a
 # second start attempt if the first one does not become ready.
 [engines.vllm]

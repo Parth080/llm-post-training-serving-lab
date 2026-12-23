@@ -1,0 +1,6 @@
+# vLLM evaluation and serving environment (Linux, CUDA). Install the project without its deps so
+# vLLM's own pins stay untouched:
+#   uv venv .venv-vllm && uv pip install --python .venv-vllm -r requirements/vllm.txt
+#   uv pip install --python .venv-vllm --no-deps -e .
+vllm==0.35.0
+pydantic==2.14.4
